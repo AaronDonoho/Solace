@@ -1761,3 +1761,10 @@ pub(crate) fn reaches(graph: &HashMap<String, Vec<String>>, from: Vec<String>, t
     }
     false
 }
+
+/// When and how an ended run ended, as its agent and the human read it.
+pub(crate) fn ended_text(run: &Value) -> String {
+    let at = run["ended"].as_u64().map(|t| format!(" at {}", super::agents::utc_text(t))).unwrap_or_default();
+    let how = run["outcome"].as_str().map(|o| format!(", {o}")).unwrap_or_default();
+    format!("This run ended{at}{how}; start a new one")
+}

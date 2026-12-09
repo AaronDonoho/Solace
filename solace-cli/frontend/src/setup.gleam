@@ -20,13 +20,20 @@ pub type Item {
     install: Bool,
     /// **Install** was pressed and hasn't answered yet.
     installing: Bool,
+    /// Why the last install of this tool failed; "" when none did.
+    error: String,
+    /// What a user should know about a tool that passes, such as the Erlang
+    /// build in use; "" when nothing.
+    notice: String,
   )
 }
 
-/// The missing tools in a `GET /setup` reply, or nothing when the reply is not one.
+/// The tools in a `GET /setup` reply that are missing or carry a notice, or
+/// nothing when the reply is not one.
 pub fn decode(text: String) -> Result(List(Item), Nil) {
   case json.parse(text, decode.at(["items"], decode.list(item_decoder()))) {
-    Ok(items) -> Ok(list.filter(items, fn(item) { !item.ok }))
+    Ok(items) ->
+      Ok(list.filter(items, fn(item) { !item.ok || item.notice != "" }))
     Error(_) -> Error(Nil)
   }
 }
@@ -38,11 +45,14 @@ fn item_decoder() -> decode.Decoder(Item) {
   use why <- decode.field("why", decode.string)
   use steps <- decode.field("steps", decode.list(step_decoder()))
   use install <- decode.optional_field("install", False, decode.bool)
-  decode.success(Item(id, label, ok, why, steps, install, False))
+  use notice <- decode.optional_field("notice", "", decode.string)
+  decode.success(Item(id, label, ok, why, steps, install, False, "", notice))
 }
 
-/// The checklist, or nothing when every tool passes. A tool Solace installs
+/// The checklist, or nothing when no tool is listed. A tool Solace installs
 /// itself has an **Install** button, which `install` hears with its id.
+/// Gleam and Erlang are marked Required: nothing is checked, tested or built
+/// without them (D-264).
 pub fn view(
   items: List(Item),
   again: msg,
@@ -58,11 +68,11 @@ pub fn view(
       html.section(
         [
           attribute.class("setup"),
-          attribute.attribute("aria-label", "Recommended setup"),
+          attribute.attribute("aria-label", "Setup"),
         ],
         [
           html.div([attribute.class("setup-head")], [
-            html.h2([], [html.text("Recommended setup")]),
+            html.h2([], [html.text("Setup")]),
             html.button(
               [attribute.class("setup-again"), event.on_click(again)],
               [html.text("Check again")],
@@ -70,7 +80,7 @@ pub fn view(
           ]),
           html.p([], [
             html.text(
-              "These tools are highly recommended: each makes part of Solace work. Install any that are missing.",
+              "Solace needs the tools marked Required to check, test and build your projects; the others make part of Solace work. Install any that are missing.",
             ),
           ]),
           html.ul(
@@ -78,7 +88,11 @@ pub fn view(
             list.map(items, fn(item) {
               html.li([], [
                 html.strong([], [html.text(item.label)]),
-                html.text(". " <> item.why),
+                required_marker(item),
+                html.text(case item.ok {
+                  True -> ": " <> item.notice
+                  False -> ". " <> item.why
+                }),
                 html.div(
                   [attribute.class("setup-steps")],
                   list.map(item.steps, fn(step) {
@@ -95,6 +109,7 @@ pub fn view(
                   }),
                 ),
                 install_button(item, install),
+                install_error(item),
               ])
             }),
           ),
@@ -138,7 +153,7 @@ fn install_button(item: Item, install: fn(String) -> msg) -> Element(msg) {
 pub fn installing(items: List(Item), id: String) -> List(Item) {
   list.map(items, fn(item) {
     case item.id == id {
-      True -> Item(..item, installing: True)
+      True -> Item(..item, installing: True, error: "")
       False -> item
     }
   })
@@ -150,43 +165,64 @@ pub fn installing(items: List(Item), id: String) -> List(Item) {
 pub fn installed(items: List(Item), id: String, reply: String) -> List(Item) {
   case decode(reply) {
     Ok(fresh) -> reloaded(list.filter(items, fn(item) { item.id != id }), fresh)
-    Error(_) -> {
-      let reason = json.parse(reply, decode.at(["message"], decode.string))
+    Error(_) ->
       list.map(items, fn(item) {
-        case item.id == id, reason {
-          True, Ok(message) ->
-            Item(..item, why: install_failure(item, message), installing: False)
-          True, Error(_) -> Item(..item, installing: False)
-          False, _ -> item
+        case item.id == id {
+          True ->
+            Item(..item, error: install_failure(item, reply), installing: False)
+          False -> item
         }
       })
-    }
   }
 }
 
 /// Why tool `item` didn't install, from the refusal's `message`: an unknown
-/// route means this version of Solace sent the request where nothing answers it.
-fn install_failure(item: Item, message: String) -> String {
-  case string.contains(message, "unknown route") {
-    True ->
-      "Solace couldn't install "
-      <> item.label
-      <> ": this version has a bug in its install request"
-    False -> message
+/// route means this version of Solace sent the request where nothing answers it,
+/// and a reply with no message means Solace didn't answer at all.
+fn install_failure(item: Item, reply: String) -> String {
+  case json.parse(reply, decode.at(["message"], decode.string)) {
+    Ok(message) ->
+      case string.contains(message, "unknown route") {
+        True ->
+          "Solace couldn't install "
+          <> item.label
+          <> ": this version has a bug in its install request"
+        False -> message
+      }
+    Error(_) ->
+      "Couldn't install " <> item.label <> ": Solace didn't answer. Try again."
   }
 }
 
 /// The fresh checklist `fresh` in place of `items`: a tool still installing
-/// in `items` stays busy until its own install answers.
+/// in `items` stays busy until its own install answers, and a tool still
+/// missing keeps why its last install failed.
 pub fn reloaded(items: List(Item), fresh: List(Item)) -> List(Item) {
-  let busy =
-    list.filter_map(items, fn(item) {
-      case item.installing {
-        True -> Ok(item.id)
-        False -> Error(Nil)
-      }
-    })
   list.map(fresh, fn(item) {
-    Item(..item, installing: list.contains(busy, item.id))
+    case list.find(items, fn(old) { old.id == item.id }) {
+      Ok(old) -> Item(..item, installing: old.installing, error: old.error)
+      Error(_) -> item
+    }
   })
+}
+
+fn required_marker(item: Item) -> Element(msg) {
+  case
+    !item.ok && { item.install || item.id == "gleam" || item.id == "erlang" }
+  {
+    True ->
+      html.span([attribute.class("setup-required")], [html.text("Required")])
+    False -> element.none()
+  }
+}
+
+fn install_error(item: Item) -> Element(msg) {
+  case item.error {
+    "" -> element.none()
+    error ->
+      html.div(
+        [attribute.class("setup-error"), attribute.attribute("role", "alert")],
+        [html.text(error)],
+      )
+  }
 }

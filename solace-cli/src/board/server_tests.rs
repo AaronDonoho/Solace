@@ -815,3 +815,23 @@ fn a_tasks_dependents_need_a_known_task() {
     assert_eq!(lookup_route(&top, "GET", &address).unwrap().unwrap(), json!({"tasks": []}));
 }
 
+/// Solace's own Gleam that is there but doesn't start isn't shown as
+/// working, and the checklist gives the reason it said.
+#[test]
+fn a_tool_solace_cannot_start_fails_the_checklist() {
+    use std::os::unix::fs::PermissionsExt;
+    let top = crate::testing::Scratch::new();
+    let tools = top.join("tools");
+    let board = std::sync::Arc::new(Board::new(top.to_path_buf(), 0));
+    let setup = crate::tools::with_folder(&tools, || {
+        let gleam = crate::tools::program_folder("gleam").unwrap().join("gleam");
+        fs::create_dir_all(gleam.parent().unwrap()).unwrap();
+        fs::write(&gleam, "#!/bin/sh\necho 'version GLIBC_2.36 not found' >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&gleam, fs::Permissions::from_mode(0o755)).unwrap();
+        board.projects_api("GET", "/setup", &json!({})).unwrap()
+    });
+    let gleam = setup["items"].as_array().unwrap().iter().find(|item| item["id"] == "gleam").cloned().unwrap();
+    assert_eq!(gleam["ok"], false, "{setup}");
+    assert_eq!(gleam["why"], "Gleam didn't start: version GLIBC_2.36 not found", "{setup}");
+}
+

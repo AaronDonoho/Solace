@@ -223,7 +223,8 @@ pub fn run_probe(root: &Path, mut cmd: Command, timeout: u64) -> Result<ProbeRun
     let mut child = cmd.process_group(0).stdout(out.try_clone()?).stderr(out).spawn()?;
     let start = Instant::now();
     let (status, cut_short) = wait_or_kill_bounded(&mut child, Duration::from_secs(timeout), Some((&log, PROBE_OUTPUT_BYTES)))?;
-    let output = diagnostics::strip_ansi(&String::from_utf8_lossy(&read_bounded(&log, PROBE_OUTPUT_BYTES as usize)?));
+    let output =
+        crate::tools::with_nif_cause(diagnostics::strip_ansi(&String::from_utf8_lossy(&read_bounded(&log, PROBE_OUTPUT_BYTES as usize)?)));
     fs::remove_file(log)?;
     Ok(ProbeRun {
         timed_out: status.is_none(),
@@ -313,7 +314,7 @@ pub(crate) fn captured(
     let start = Instant::now();
     let status = wait_or_kill(&mut child, Duration::from_secs(timeout))?;
     let secs = start.elapsed().as_secs_f64();
-    let output = diagnostics::strip_ansi(&fs::read_to_string(&log)?);
+    let output = crate::tools::with_nif_cause(diagnostics::strip_ansi(&fs::read_to_string(&log)?));
     fs::remove_file(log)?;
     Ok((status, secs, output))
 }

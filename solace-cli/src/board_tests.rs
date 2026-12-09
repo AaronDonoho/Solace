@@ -3878,14 +3878,64 @@ const ASKED_TO_TODO: &str = concat!(
 fn an_approval_that_cannot_save_its_task_creates_none() {
     let (p, tid, qid) = task_proposal("work", &["task", "propose"], json!({"title": "Fix sessions"}));
     let local = crate::board::task_model::local_path(&store_dir(&scope::top(&p.root)).join(format!("{tid}.json")));
-    // The save writes beside its file first, so a folder there makes it fail.
-    let part = local.with_file_name(format!("{tid}.json.tmp"));
-    std::fs::create_dir_all(&part).unwrap();
+    // The save writes beside its file first, so a read-only folder makes it fail.
+    use std::os::unix::fs::PermissionsExt;
+    let folder = local.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
     assert!(api(&p.root, "POST", &format!("/tasks/{tid}/questions/{qid}"), json!({"option": "Approve"})).is_err());
     assert_eq!(all_tasks(&p.root).unwrap().len(), 1);
     assert!(task(&p.root, &tid).unwrap()["questions"][0]["answer"].is_null());
-    std::fs::remove_dir(&part).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
     let said = answer_task_proposal(&p.root, &tid, &qid, "Approve");
     assert!(said.starts_with("Approved and created task:"), "{said}");
     assert_eq!(all_tasks(&p.root).unwrap().len(), 2);
+}
+
+/// A run with no record, an unreadable record or an ended state says so, with
+/// when and how it ended; a damaged record is left as it was.
+#[test]
+fn a_strategy_run_says_why_it_is_unknown_or_ended() {
+    let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let top = scope::top(&p.root);
+    let runs = top.join(".solace/strategy/runs");
+    fs::create_dir_all(&runs).unwrap();
+    fs::write(runs.join("r3.json"), "{\"id\":\"r3\",").unwrap();
+    let run = json!({"id":"r2","kind":"strategy","state":"ended","ended":1760000000u64,"outcome":"stopped",
+        "context":{"kind":"page"},"notes":[],"questions":[]});
+    fs::write(runs.join("r2.json"), run.to_string()).unwrap();
+    let missing = strategy_guard(&top, "r9", &["strategy", "task"]).unwrap_err().0;
+    assert!(missing.starts_with("E7023") && missing.contains("unknown strategy run r9: it has no record"), "{missing}");
+    let damaged = strategy_guard(&top, "r3", &["strategy", "task"]).unwrap_err().0;
+    assert!(damaged.starts_with("E7023") && damaged.contains("r3.json can't be read"), "{damaged}");
+    assert_eq!(fs::read_to_string(runs.join("r3.json")).unwrap(), "{\"id\":\"r3\",");
+    let ended = strategy_guard(&top, "r2", &["strategy", "show", "task", "t1"]).unwrap_err().0;
+    assert!(
+        ended.starts_with("E7003") && ended.contains("This run ended at Oct 9, 2025 8:53 AM (UTC), stopped; start a new one."),
+        "{ended}"
+    );
+}
+
+/// A proposal sent after its run ended isn't asked: the run's notes keep it in
+/// full, and its agent is told the run ended and to stop.
+#[test]
+fn a_proposal_from_an_ended_strategy_run_is_kept_as_a_note() {
+    let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let top = scope::top(&p.root);
+    let runs = top.join(".solace/strategy/runs");
+    fs::create_dir_all(&runs).unwrap();
+    fs::create_dir_all(store_dir(&top)).unwrap();
+    let run = json!({"id":"r2","kind":"strategy","state":"ended","ended":1760000000u64,"outcome":"stopped",
+        "context":{"kind":"page"},"notes":[],"questions":[]});
+    fs::write(runs.join("r2.json"), run.to_string()).unwrap();
+    let server = fake_server(&top, |top, _| tasks::drain(top));
+    server.recv_timeout(Duration::from_secs(5)).unwrap();
+    let a = ["strategy", "task"];
+    assert!(strategy_guard(&top, "r2", &a).is_ok());
+    let e = strategy_command(&top, "r2", &a, &mut || Ok("{\"title\":\"Keep me\",\"body\":\"All of it\"}".into()), 10_000).unwrap_err().0;
+    assert!(e.starts_with("E7003") && e.contains("start a new one. Your proposal is kept in the run's notes"), "{e}");
+    let run = tasks::strategy_run(&top, "r2").unwrap();
+    assert_eq!(run["questions"], json!([]));
+    let note = run["notes"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap().to_string();
+    assert!(note.starts_with("This run ended at Oct 9, 2025 8:53 AM (UTC), stopped; start a new one."), "{note}");
+    assert!(note.contains("Create task \"Keep me\"") && note.contains("All of it"), "{note}");
 }

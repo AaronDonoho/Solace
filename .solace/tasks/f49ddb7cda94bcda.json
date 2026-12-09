@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nInstall (`tools.install`, `tools.install_into`) counts a tool as installed once its program file exists. It never runs the program. On Linux with an older glibc (the core system library; Ubuntu 22.04 has 2.35 and RHEL 9 has 2.34), Solace's pinned Erlang 29.1.2 build needs glibc 2.36 and doesn't start. Install still reports success, and the checklist then shows Erlang as installed. Every Gleam command on the Erlang target then fails later.\n\nFrom Aaron's review of PR #2 (item 1, the part everyone agrees on). Which copy Solace uses when its own can't start is still being decided with the human (D-264) and is **not** part of this task.\n\n## Change\n- After unpacking, Install runs the tool once (for example `gleam --version`, and for Erlang a command that starts and halts the runtime). If it doesn't start, Install fails. The failure names the tool and includes the reason the program gave (for example the missing glibc version). The failed copy is not left counted as installed.\n- The first-run checklist doesn't show a tool as working when Solace's copy is there but doesn't start. It shows the same failure reason.\n\n## Done when\n- Tests, in separate test files (AGENTS.md):\n  - A copy that starts installs and passes the checklist.\n  - A copy whose program exists but doesn't start makes Install fail with its reason, and the checklist doesn't show it as working.\n- Existing install tests still pass.\n\n## Out of scope\n- Falling back to a Gleam or Erlang on PATH, or switching which Erlang build is downloaded. Both wait on the D-264 discussion.",
+  "closedTime": 1796368492,
+  "column": "complete",
+  "createdTime": 1796367192,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-cli",
+  "id": "f49ddb7cda94bcda",
+  "links": [],
+  "milestone": null,
+  "rank": 474.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "tools: check Gleam and Erlang start after Install"
+}

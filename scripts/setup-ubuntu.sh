@@ -63,10 +63,14 @@ cargo install --locked --path "$repo/solace-cli"
 step "Pilot build (the Rust tests copy bench/pilot-large/build)"
 # Solace's own tools folder, as the first-run checklist installs it.
 tools="${XDG_DATA_HOME:-$HOME/.local/share}/solace/tools"
-gleam=$(ls -d "$tools"/gleam-*/gleam 2>/dev/null | sort -V | tail -n 1)
-erl_bin=$(ls -d "$tools"/erlang-*/bin 2>/dev/null | sort -V | tail -n 1)
+gleam=$(ls -d "$tools"/gleam-*/gleam 2>/dev/null | sort -V | tail -n 1 || true)
+erl_bin=$(ls -d "$tools"/erlang-*/bin 2>/dev/null | sort -V | tail -n 1 || true)
 if [ -n "$gleam" ] && [ -n "$erl_bin" ]; then
-    (cd "$repo/bench/pilot-large" && PATH="$erl_bin:$PATH" "$gleam" test >/dev/null 2>&1 && echo "built")
+    if (cd "$repo/bench/pilot-large" && PATH="$erl_bin:$PATH" "$gleam" test >/dev/null 2>&1); then
+        echo "built"
+    else
+        echo "failed: gleam test in bench/pilot-large did not pass, so the Rust tests that copy its build will fail"
+    fi
 else
     echo "skipped: install Gleam and Erlang with Install on Solace's first-run checklist, then run this script again"
 fi

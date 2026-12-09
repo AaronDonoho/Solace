@@ -19,6 +19,8 @@ pub fn the_checklist_lists_only_missing_tools_test() {
         ],
         False,
         False,
+        "",
+        "",
       ),
     ])
   assert setup.decode("not json") == Error(Nil)
@@ -28,7 +30,7 @@ pub fn the_checklist_is_hidden_when_every_tool_passes_test() {
   let page =
     element.to_string(setup.view([], frontend.CheckSetup, frontend.InstallTool))
   assert string.contains(page, "hidden")
-  assert !string.contains(page, "Recommended setup")
+  assert !string.contains(page, ">Setup</h2>")
 }
 
 pub fn the_checklist_names_the_tool_why_and_install_step_test() {
@@ -43,6 +45,8 @@ pub fn the_checklist_names_the_tool_why_and_install_step_test() {
       ],
       False,
       False,
+      "",
+      "",
     )
   let page =
     element.to_string(setup.view(
@@ -51,7 +55,8 @@ pub fn the_checklist_names_the_tool_why_and_install_step_test() {
       frontend.InstallTool,
     ))
   assert string.contains(page, "class=\"setup\"")
-  assert string.contains(page, "Recommended setup")
+  assert string.contains(page, ">Setup</h2>")
+  assert string.contains(page, "marked Required")
   assert string.contains(page, "Gleam builds your projects.")
   assert string.contains(page, "sudo pacman -S gleam")
   assert string.contains(page, "<code>sudo pacman -S gleam</code>")
@@ -71,6 +76,8 @@ pub fn a_check_again_reply_shows_and_then_hides_the_checklist_test() {
       ],
       False,
       False,
+      "",
+      "",
     )
   let model =
     frontend.Model(
@@ -82,10 +89,7 @@ pub fn a_check_again_reply_shows_and_then_hides_the_checklist_test() {
       0,
       [item],
     )
-  assert string.contains(
-    element.to_string(frontend.view(model)),
-    "Recommended setup",
-  )
+  assert string.contains(element.to_string(frontend.view(model)), ">Setup</h2>")
   let missing =
     "{\"items\":[{\"id\":\"git\",\"label\":\"Git\",\"ok\":false,\"why\":\"Git keeps history.\",\"steps\":[{\"text\":\"sudo apt install git\",\"command\":true}]}]}"
   let #(model, _) = frontend.update(model, frontend.SetupLoaded(missing))
@@ -95,7 +99,7 @@ pub fn a_check_again_reply_shows_and_then_hides_the_checklist_test() {
   assert model.setup == []
   assert !string.contains(
     element.to_string(frontend.view(model)),
-    "Recommended setup",
+    ">Setup</h2>",
   )
 }
 
@@ -111,6 +115,8 @@ pub fn a_broken_reply_keeps_the_checklist_shown_test() {
       ],
       False,
       False,
+      "",
+      "",
     )
   let model =
     frontend.Model(
@@ -139,16 +145,13 @@ pub fn a_later_failure_shows_the_checklist_again_test() {
     )
   assert !string.contains(
     element.to_string(frontend.view(model)),
-    "Recommended setup",
+    ">Setup</h2>",
   )
   let missing =
     "{\"items\":[{\"id\":\"git\",\"label\":\"Git\",\"ok\":false,\"why\":\"Git keeps history.\",\"steps\":[{\"text\":\"sudo apt install git\",\"command\":true}]}]}"
   let #(model, _) = frontend.update(model, frontend.SetupLoaded(missing))
   assert list.length(model.setup) == 1
-  assert string.contains(
-    element.to_string(frontend.view(model)),
-    "Recommended setup",
-  )
+  assert string.contains(element.to_string(frontend.view(model)), ">Setup</h2>")
 }
 
 pub fn the_checklist_separates_explanations_from_commands_test() {
@@ -164,6 +167,8 @@ pub fn the_checklist_separates_explanations_from_commands_test() {
       ],
       False,
       False,
+      "",
+      "",
     )
   let page =
     element.to_string(setup.view(
@@ -212,6 +217,8 @@ pub fn a_failed_install_says_why_and_can_be_tried_again_test() {
       [],
       True,
       True,
+      "",
+      "",
     )
   let reply =
     "{\"code\":\"E7001\",\"message\":\"The Erlang download didn't match its checksum, so nothing was installed.\"}"
@@ -219,32 +226,39 @@ pub fn a_failed_install_says_why_and_can_be_tried_again_test() {
     == [
       setup.Item(
         ..item,
-        why: "The Erlang download didn't match its checksum, so nothing was installed.",
+        error: "The Erlang download didn't match its checksum, so nothing was installed.",
         installing: False,
       ),
     ]
   assert setup.installed([item], "erlang", "not json")
-    == [setup.Item(..item, installing: False)]
+    == [
+      setup.Item(
+        ..item,
+        error: "Couldn't install Erlang/OTP: Solace didn't answer. Try again.",
+        installing: False,
+      ),
+    ]
 }
 
 pub fn a_finished_install_shows_the_fresh_checklist_test() {
-  let gleam = setup.Item("gleam", "Gleam", False, "", [], True, True)
-  let erlang = setup.Item("erlang", "Erlang/OTP", False, "", [], True, True)
+  let gleam = setup.Item("gleam", "Gleam", False, "", [], True, True, "", "")
+  let erlang =
+    setup.Item("erlang", "Erlang/OTP", False, "", [], True, True, "", "")
   let reply =
     "{\"items\":[{\"id\":\"gleam\",\"label\":\"Gleam\",\"ok\":true,\"why\":\"\",\"steps\":[],\"install\":false},{\"id\":\"erlang\",\"label\":\"Erlang/OTP\",\"ok\":false,\"why\":\"\",\"steps\":[],\"install\":true}]}"
   assert setup.installed([gleam, erlang], "gleam", reply)
-    == [setup.Item("erlang", "Erlang/OTP", False, "", [], True, True)]
+    == [setup.Item("erlang", "Erlang/OTP", False, "", [], True, True, "", "")]
 }
 
 pub fn an_install_refused_by_a_solace_bug_says_so_plainly_test() {
-  let item = setup.Item("gleam", "Gleam", False, "", [], True, True)
+  let item = setup.Item("gleam", "Gleam", False, "", [], True, True, "", "")
   let reply =
     "{\"code\":\"E7001\",\"message\":\"E7001 command refused\\n  at task\\n  unknown route\\n\"}"
   assert setup.installed([item], "gleam", reply)
     == [
       setup.Item(
         ..item,
-        why: "Solace couldn't install Gleam: this version has a bug in its install request",
+        error: "Solace couldn't install Gleam: this version has a bug in its install request",
         installing: False,
       ),
     ]
@@ -280,4 +294,100 @@ pub fn an_install_stays_busy_through_a_reload_until_it_answers_test() {
     element.to_string(frontend.view(model)),
     "Installing…",
   )
+}
+
+pub fn the_checklist_marks_gleam_and_erlang_required_test() {
+  let gleam =
+    setup.Item(
+      "gleam",
+      "Gleam",
+      False,
+      "",
+      [setup.Step("Install it.", False)],
+      False,
+      False,
+      "",
+      "",
+    )
+  let erlang =
+    setup.Item("erlang", "Erlang/OTP", False, "", [], True, False, "", "")
+  let git = setup.Item("git", "Git", False, "", [], False, False, "", "")
+  let page =
+    element.to_string(setup.view(
+      [gleam, erlang, git],
+      frontend.CheckSetup,
+      frontend.InstallTool,
+    ))
+  assert string.contains(
+    page,
+    "<strong>Gleam</strong><span class=\"setup-required\">Required</span>",
+  )
+  assert string.contains(
+    page,
+    "<strong>Erlang/OTP</strong><span class=\"setup-required\">Required</span>",
+  )
+  assert !string.contains(page, "<strong>Git</strong><span")
+}
+
+pub fn a_failed_install_stays_shown_until_the_tool_installs_test() {
+  let missing =
+    "{\"items\":[{\"id\":\"erlang\",\"label\":\"Erlang/OTP\",\"ok\":false,\"why\":\"Gleam projects run on Erlang.\",\"steps\":[],\"install\":true},{\"id\":\"git\",\"label\":\"Git\",\"ok\":false,\"why\":\"Git keeps history.\",\"steps\":[]}]}"
+  let failure = "The Erlang download failed its checksum"
+  let assert Ok(items) = setup.decode(missing)
+  let model =
+    frontend.Model(
+      frontend.Board,
+      [frontend.Board],
+      frontend.no_focus,
+      [],
+      [],
+      0,
+      items,
+    )
+  let #(model, _) = frontend.update(model, frontend.InstallTool("erlang"))
+  let #(model, _) =
+    frontend.update(
+      model,
+      frontend.ToolInstalled("erlang", "{\"message\":\"" <> failure <> "\"}"),
+    )
+  let #(model, _) = frontend.update(model, frontend.SetupLoaded(missing))
+  let page = element.to_string(frontend.view(model))
+  assert string.contains(page, "role=\"alert\"")
+  assert string.contains(page, failure)
+  assert string.contains(page, "Gleam projects run on Erlang.")
+  let #(model, _) = frontend.update(model, frontend.InstallTool("erlang"))
+  assert !string.contains(element.to_string(frontend.view(model)), failure)
+  let #(model, _) =
+    frontend.update(
+      model,
+      frontend.ToolInstalled("erlang", "{\"message\":\"" <> failure <> "\"}"),
+    )
+  let installed =
+    "{\"items\":[{\"id\":\"erlang\",\"label\":\"Erlang/OTP\",\"ok\":true,\"why\":\"\",\"steps\":[],\"install\":true},{\"id\":\"git\",\"label\":\"Git\",\"ok\":false,\"why\":\"Git keeps history.\",\"steps\":[]}]}"
+  let #(model, _) = frontend.update(model, frontend.SetupLoaded(installed))
+  let page = element.to_string(frontend.view(model))
+  assert !string.contains(page, failure)
+  assert !string.contains(page, "role=\"alert\"")
+  let #(model, _) = frontend.update(model, frontend.SetupLoaded(missing))
+  assert !string.contains(element.to_string(frontend.view(model)), failure)
+}
+
+pub fn the_checklist_shows_the_static_erlang_build_in_use_test() {
+  let reply =
+    "{\"items\":[{\"id\":\"gleam\",\"label\":\"Gleam\",\"ok\":true,\"why\":\"\",\"steps\":[],\"install\":false},{\"id\":\"erlang\",\"label\":\"Erlang/OTP\",\"ok\":true,\"why\":\"\",\"steps\":[],\"install\":false,\"notice\":\"using the static build, which runs on this Linux but can't load C add-ons (NIFs) from packages.\"}]}"
+  let assert Ok(items) = setup.decode(reply)
+  assert list.map(items, fn(item) { item.id }) == ["erlang"]
+  let page =
+    element.to_string(setup.view(
+      items,
+      frontend.CheckSetup,
+      frontend.InstallTool,
+    ))
+  assert string.contains(page, ">Setup</h2>")
+  assert string.contains(
+    page,
+    "<strong>Erlang/OTP</strong>: using the static build, which runs on this Linux but can&#39;t load C add-ons (NIFs) from packages.",
+  )
+  assert !string.contains(page, "Required</span>")
+  assert !string.contains(page, ">Install</button>")
 }

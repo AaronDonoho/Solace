@@ -3188,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "solace-app"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "libc",
  "serde_json",

@@ -1,0 +1,19 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nOn Linux with a glibc older than 2.36 (Ubuntu 22.04, RHEL 9), Solace's pinned Erlang 29.1.2 build doesn't start. Since task:f49ddb7cda94bcda, Install says so instead of reporting success, but those users still have no working Erlang. On `main` their own Erlang works, so PR #2 would be a step backwards for them.\n\nThe human and Aaron agreed (PR #2) to fix this with the statically linked Erlang build of the **same version** from the same publisher (`gleam-community/erlang-linux-builds`), not with a Gleam or Erlang found on PATH. The static build carries its own libraries and runs on any Linux. It can't load NIFs (C add-ons from third-party packages) and leaves out the graphical tools (observer, debugger).\n\n## First step: check before building\n- Confirm that a static build exists for Erlang 29.1.2 on x86_64 and aarch64 Linux, with published checksums.\n- Confirm that Solace's own Erlang-target tests pass with it.\n- If either fails, stop and ask the human. Don't pick another version or source.\n\n## Change\n1. **Fallback:** on Linux, Install downloads the normal build first, as today. If the start check fails, Install downloads the static build of the same version, checks it against its checksum, and runs the start check on it. Only if that fails too does Install fail, with the reasons. `tools.RELEASES` lists the static builds beside the normal ones.\n2. **Solace knows which build it is using.** Every Gleam/Erlang action keeps using Solace's copy. Nothing from PATH or the home folder is used.\n3. **Remember the start check** (Aaron): once a copy has started, Solace doesn't run it again just to check, until the program changes (for example its file size or modified time). Today the setup checklist runs the program on every reload, so this applies to the checklist too.\n4. **Checklist says when the static build is in use** (Aaron), so a user whose project then fails can tell why. The human decides the wording.\n5. **A NIF failure names its cause** (Aaron): when the static build is in use and a check, test, probe or build fails because a NIF couldn't load, the error says the static Erlang build is in use and can't load C add-ons.\n\n## Done when\nTests, in separate test files (AGENTS.md):\n- A normal build that doesn't start leads to the static build being installed and used. A normal build that starts never downloads the static one.\n- Both failing makes Install fail with both reasons, and nothing is counted as installed.\n- A copy that already passed the start check isn't run again until its program changes.\n- The checklist reports the static build when it's in use.\n- With the static build in use, a NIF load failure gives the message from point 5.\n- Existing install and checklist tests still pass.\n\n## Out of scope\n- Any fallback to a Gleam or Erlang on PATH.\n- Static build on macOS (its build already runs there).\n- Pinning any tool other than Gleam and Erlang.",
+  "closedTime": 1796856399,
+  "column": "complete",
+  "createdTime": 1796854738,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-cli",
+  "id": "5aa7b8c55778cdf6",
+  "links": [],
+  "milestone": null,
+  "rank": 475.0,
+  "scope": [
+    "solace-cli",
+    "solace-cli/frontend"
+  ],
+  "title": "tools: static Erlang when the normal build won't start"
+}

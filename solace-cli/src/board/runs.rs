@@ -571,7 +571,7 @@ impl Watch<'_> {
             }
             Watch::Strategy(top) => match tasks::strategy_run(top, rid) {
                 Some(run) => Ok((run, false)),
-                None => err("E7023", format!("unknown strategy run {rid}")),
+                None => err("E7023", format!("unknown strategy run {rid}: {}", tasks::strategy::unknown_run_reason(top, rid))),
             },
         }
     }

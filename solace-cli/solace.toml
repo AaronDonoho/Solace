@@ -4,7 +4,7 @@ watch_limit = 262144
 # Files Solace doesn't watch or search (agents can still read and write them).
 unwatched = []
 # D-263: tools the tests need; `test` stops in one line while one is missing or older.
-test_tools = ["gleam", "node >= 19"]
+test_tools = ["gleam", { tool = "node >= 19", tests = ["versions::"] }]
 
 # Folders outside this project that a sandboxed cargo command may read, relative to it.
 [sandbox]

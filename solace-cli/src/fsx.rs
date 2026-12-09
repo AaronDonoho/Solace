@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 mod tests;
 /// Writes a file whole or not at all: a reader never sees half of it.
 pub(crate) fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), Failure> {
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(format!(".{}.{}.tmp", std::process::id(), TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let tmp = temp_beside(path);
     fs::write(&tmp, bytes)?;
     match fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
@@ -50,11 +49,19 @@ pub(crate) fn try_lock_file(path: &Path) -> Result<Option<fs::File>, Failure> {
 /// a power loss never leaves an empty file.
 pub(crate) fn replace_bytes(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), Failure> {
     fs::create_dir_all(dir)?;
-    let (part, to) = (dir.join(format!("{name}.tmp")), dir.join(name));
-    let mut f = fs::File::create(&part)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    fs::rename(&part, &to)?;
+    let to = dir.join(name);
+    let part = temp_beside(&to);
+    let written = (|| -> Result<(), Failure> {
+        let mut f = fs::File::create(&part)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&part, &to)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    written?;
     fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
@@ -125,3 +132,11 @@ fn copy_modified_time(from: &Path, to: &Path) {
 }
 
 static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A temporary file beside `path`, named for this process and write, so two
+/// writes of one file never share it.
+fn temp_beside(path: &Path) -> std::path::PathBuf {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".{}.{}.tmp", std::process::id(), TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    tmp.into()
+}

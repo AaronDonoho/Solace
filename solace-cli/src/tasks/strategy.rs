@@ -311,10 +311,7 @@ pub(crate) fn put_run(top: &Path, run: &Value) -> Result<(), Failure> {
 
 /// One workspace run as its file holds it, strategy or design, if there is one.
 pub(crate) fn strategy_run(top: &Path, rid: &str) -> Option<Value> {
-    run_record(top, STRATEGY_RUN, rid)
-        .or_else(|| run_record(top, crate::board::roles::NOTES_RUN, rid))
-        .or_else(|| run_record(top, crate::board::roles::DESIGN_RUN, rid))
-        .or_else(|| run_record(top, crate::board::roles::SYSTEM_REVIEW_RUN, rid))
+    RUN_KINDS.iter().find_map(|kind| run_record(top, kind, rid))
 }
 
 /// Changes strategy run `rid` with `f`, read and written as one operation.
@@ -325,7 +322,9 @@ pub(crate) fn update_run<R: Send + 'static>(
 ) -> Result<R, Failure> {
     let (root, rid) = (top.to_path_buf(), rid.to_string());
     op(top, move || {
-        let Some(mut run) = strategy_run(&root, &rid) else { return board::err("E7023", format!("unknown run {rid}")) };
+        let Some(mut run) = strategy_run(&root, &rid) else {
+            return board::err("E7023", format!("unknown run {rid}: {}", unknown_run_reason(&root, &rid)));
+        };
         let out = f(&mut run)?;
         put_run(&root, &run)?;
         Ok(out)
@@ -334,7 +333,7 @@ pub(crate) fn update_run<R: Send + 'static>(
 
 /// Ends the workspace runs a previous server left going: their agents are gone.
 pub fn end_strategy_runs(top: &Path) -> Result<(), Failure> {
-    for kind in [STRATEGY_RUN, crate::board::roles::DESIGN_RUN, crate::board::roles::NOTES_RUN, crate::board::roles::SYSTEM_REVIEW_RUN] {
+    for kind in RUN_KINDS {
         for run in run_records(top, kind).into_iter().filter(|r| r["state"] != "ended") {
             let rid = run["id"].as_str().unwrap_or("").to_string();
             update_run(top, &rid.clone(), move |r| {
@@ -1360,4 +1359,20 @@ pub(crate) fn start_workspace_run(top: &Path, family: Family, context: Value, me
     note(&mut run, "solace", Some(&id), message);
     put_run(top, &run)?;
     Ok(run)
+}
+
+/// Every kind of workspace run, each kept in its own folder.
+const RUN_KINDS: [&str; 4] =
+    [STRATEGY_RUN, crate::board::roles::NOTES_RUN, crate::board::roles::DESIGN_RUN, crate::board::roles::SYSTEM_REVIEW_RUN];
+
+/// Why workspace run `rid` reads as unknown: it has no record, or its record
+/// can't be read.
+pub(crate) fn unknown_run_reason(top: &Path, rid: &str) -> String {
+    let record = crate::board::task_model::valid_id(rid)
+        .then(|| RUN_KINDS.iter().map(|kind| run_dir(top, kind).join(format!("{rid}.json"))).find(|p| p.exists()))
+        .flatten();
+    match record {
+        Some(p) => format!("its record {} can't be read", p.display()),
+        None => "it has no record".to_string(),
+    }
 }

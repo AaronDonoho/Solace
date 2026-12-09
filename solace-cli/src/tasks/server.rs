@@ -372,8 +372,14 @@ pub(crate) fn apply(top: &Path, m: &Value) -> Result<Option<String>, Failure> {
             "strategy_note" => note(&mut run, "agent", Some(rid), m["text"].as_str().unwrap_or("")),
             // A proposal can no longer be answered once the run has ended.
             "strategy_propose" if ended => {
-                let what = m["question"]["text"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string();
-                note(&mut run, "solace", Some(rid), &format!("A proposal arrived after the run ended, so it was not asked: {what}"));
+                let what = m["question"]["text"].as_str().unwrap_or("");
+                let ended = crate::board::task_model::ended_text(&run);
+                note(
+                    &mut run,
+                    "solace",
+                    Some(rid),
+                    &format!("{ended}. This proposal arrived after the run ended, so it was not asked:\n\n{what}"),
+                );
             }
             // A question's time is when it is asked, so it orders among the notes;
             // `after`, the notes before it, orders it among those of the same second.

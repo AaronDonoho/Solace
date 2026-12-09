@@ -1,17 +1,9 @@
 use super::*;
 use crate::testing::Scratch;
 
-/// A Gleam archive holding a stand-in `gleam`, and its checksum.
+/// A Gleam archive holding a stand-in `gleam` that starts, and its checksum.
 fn gleam_archive(dir: &Path) -> (Vec<u8>, String) {
-    let src = dir.join("src");
-    fs::create_dir_all(&src).unwrap();
-    fs::write(src.join("gleam"), "#!/bin/sh\necho gleam 1.19.2\n").unwrap();
-    let archive = dir.join("gleam.tar.gz");
-    let ok = Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&src).arg("gleam").status().unwrap().success();
-    assert!(ok);
-    let bytes = fs::read(&archive).unwrap();
-    let sum = crate::sha256(&bytes);
-    (bytes, sum)
+    gleam_archive_running(dir, "#!/bin/sh\necho gleam 1.19.2\n")
 }
 
 fn pinned_gleam(sha256: &str) -> Release {
@@ -21,6 +13,7 @@ fn pinned_gleam(sha256: &str) -> Release {
         systems: &[],
         url: "https://example.invalid/gleam.tar.gz",
         sha256: sha256.to_string().leak(),
+        static_build: false,
     }
 }
 
@@ -30,7 +23,7 @@ fn a_download_that_misses_its_checksum_installs_nothing() {
     let (bytes, _) = gleam_archive(&dir);
     let tools = dir.join("tools");
     let fetch = |_: &str, to: &Path| -> Result<(), Failure> { Ok(fs::write(to, &bytes)?) };
-    let e = install_into(&pinned_gleam(&"0".repeat(64)), &tools, &fetch).unwrap_err();
+    let e = install_into(&[&pinned_gleam(&"0".repeat(64))], &tools, &fetch).unwrap_err();
     assert_eq!(e.0, "The Gleam download didn't match its checksum, so nothing was installed.");
     assert_eq!(fs::read_dir(&tools).unwrap().count(), 0, "neither the install nor its download is left");
     with_folder(&tools, || assert_eq!(crate::language::tool_path("gleam"), None));
@@ -41,7 +34,7 @@ fn a_failed_download_names_the_tool_and_installs_nothing() {
     let dir = Scratch::new();
     let tools = dir.join("tools");
     let fetch = |_: &str, _: &Path| -> Result<(), Failure> { fail("curl: (6) Could not resolve host: github.com") };
-    let e = install_into(&pinned_gleam(&"0".repeat(64)), &tools, &fetch).unwrap_err();
+    let e = install_into(&[&pinned_gleam(&"0".repeat(64))], &tools, &fetch).unwrap_err();
     assert_eq!(e.0, "Couldn't download Gleam: curl: (6) Could not resolve host: github.com");
     assert_eq!(fs::read_dir(&tools).unwrap().count(), 0);
 }
@@ -52,7 +45,7 @@ fn an_installed_tool_is_found_before_one_on_path() {
     let (bytes, sum) = gleam_archive(&dir);
     let tools = dir.join("tools");
     let fetch = |_: &str, to: &Path| -> Result<(), Failure> { Ok(fs::write(to, &bytes)?) };
-    install_into(&pinned_gleam(&sum), &tools, &fetch).unwrap();
+    install_into(&[&pinned_gleam(&sum)], &tools, &fetch).unwrap();
     let other = dir.join("other");
     fs::create_dir_all(&other).unwrap();
     fs::write(other.join("gleam"), "").unwrap();
@@ -83,7 +76,12 @@ fn erlang_programs_are_found_in_its_bin_folder_and_put_first_on_path() {
 fn every_tool_is_pinned_once_per_system() {
     for system in ["x86_64-linux-gnu", "x86_64-linux-musl", "aarch64-linux-gnu", "aarch64-linux-musl", "x86_64-macos", "aarch64-macos"] {
         for tool in TOOLS {
-            assert_eq!(RELEASES.iter().filter(|r| r.tool == tool && r.systems.contains(&system)).count(), 1, "{tool} on {system}");
+            let count = |static_build: bool| {
+                RELEASES.iter().filter(|r| r.tool == tool && r.static_build == static_build && r.systems.contains(&system)).count()
+            };
+            assert_eq!(count(false), 1, "{tool} on {system}");
+            let fallback = tool == "erlang" && system.contains("linux");
+            assert_eq!(count(true), usize::from(fallback), "static {tool} on {system}");
         }
     }
     for r in &RELEASES {
@@ -138,11 +136,11 @@ fn a_tool_folder_without_its_program_is_installed_again() {
     fs::create_dir_all(&dest).unwrap();
     with_folder(&tools, || assert_eq!(crate::language::tool_path("gleam"), None));
     let fetch = |_: &str, to: &Path| -> Result<(), Failure> { Ok(fs::write(to, &bytes)?) };
-    install_into(&pinned_gleam(&sum), &tools, &fetch).unwrap();
+    install_into(&[&pinned_gleam(&sum)], &tools, &fetch).unwrap();
     assert!(dest.join("gleam").is_file());
     with_folder(&tools, || assert_eq!(crate::language::tool_path("gleam"), Some(dest.join("gleam"))));
     let refuse = |_: &str, _: &Path| -> Result<(), Failure> { fail("downloaded again") };
-    install_into(&pinned_gleam(&sum), &tools, &refuse).unwrap();
+    install_into(&[&pinned_gleam(&sum)], &tools, &refuse).unwrap();
 }
 
 /// Saving, formatting, building, checking and a declared `gleam` command
@@ -185,4 +183,262 @@ fn gleam_on_the_erlang_target_stops_without_solaces_erlang() {
     });
     assert_eq!(err, "E6013 `erl` is not installed; install it with Install on Solace's checklist");
     assert!(!ran && !solace_ran.exists(), "nothing runs");
+}
+
+/// A Gleam archive holding a stand-in `gleam` that runs `script`, and its checksum.
+fn gleam_archive_running(dir: &Path, script: &str) -> (Vec<u8>, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let gleam = src.join("gleam");
+    fs::write(&gleam, script).unwrap();
+    fs::set_permissions(&gleam, fs::Permissions::from_mode(0o755)).unwrap();
+    let archive = dir.join("gleam.tar.gz");
+    let ok = Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&src).arg("gleam").status().unwrap().success();
+    assert!(ok);
+    let bytes = fs::read(&archive).unwrap();
+    let sum = crate::sha256(&bytes);
+    (bytes, sum)
+}
+
+#[test]
+fn a_tool_that_does_not_start_is_not_installed() {
+    let dir = Scratch::new();
+    let (bytes, sum) = gleam_archive_running(&dir, "#!/bin/sh\necho 'version GLIBC_2.36 not found' >&2\nexit 1\n");
+    let tools = dir.join("tools");
+    let fetch = |_: &str, to: &Path| -> Result<(), Failure> { Ok(fs::write(to, &bytes)?) };
+    let e = install_into(&[&pinned_gleam(&sum)], &tools, &fetch).unwrap_err();
+    assert_eq!(e.0, "Gleam didn't start: version GLIBC_2.36 not found");
+    assert_eq!(fs::read_dir(&tools).unwrap().count(), 0, "neither the install nor its download is left");
+    with_folder(&tools, || assert_eq!(crate::language::tool_path("gleam"), None));
+}
+
+#[test]
+fn an_installed_tool_that_does_not_start_is_installed_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new();
+    let (bytes, sum) = gleam_archive(&dir);
+    let tools = dir.join("tools");
+    let gleam = install_folder(&tools, "gleam").join("gleam");
+    fs::create_dir_all(gleam.parent().unwrap()).unwrap();
+    fs::write(&gleam, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&gleam, fs::Permissions::from_mode(0o755)).unwrap();
+    let fetch = |_: &str, to: &Path| -> Result<(), Failure> { Ok(fs::write(to, &bytes)?) };
+    install_into(&[&pinned_gleam(&sum)], &tools, &fetch).unwrap();
+    assert_eq!(fs::read_to_string(&gleam).unwrap(), "#!/bin/sh\necho gleam 1.19.2\n");
+}
+
+/// An Erlang archive holding a stand-in `bin/erl` that runs `script`, and its checksum.
+fn erlang_archive_running(dir: &Path, script: &str) -> (Vec<u8>, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let src = dir.join("src");
+    let erl = src.join("bin").join("erl");
+    fs::create_dir_all(erl.parent().unwrap()).unwrap();
+    fs::write(&erl, script).unwrap();
+    fs::set_permissions(&erl, fs::Permissions::from_mode(0o755)).unwrap();
+    let archive = dir.join("erlang.tar.gz");
+    assert!(Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&src).arg("bin").status().unwrap().success());
+    let bytes = fs::read(&archive).unwrap();
+    let sum = crate::sha256(&bytes);
+    (bytes, sum)
+}
+
+/// Erlang's normal build running `normal` and its static build running
+/// `fallback`, and each one's archive by URL.
+fn erlang_releases(dir: &Path, normal: &str, fallback: &str) -> (Vec<Release>, std::collections::HashMap<&'static str, Vec<u8>>) {
+    let (normal_bytes, normal_sum) = erlang_archive_running(&dir.join("normal"), normal);
+    let (static_bytes, static_sum) = erlang_archive_running(&dir.join("static"), fallback);
+    let release = |url: &'static str, sha256: String, static_build: bool| Release {
+        tool: "erlang",
+        version: version("erlang"),
+        systems: &[],
+        url,
+        sha256: sha256.leak(),
+        static_build,
+    };
+    let normal_url = "https://example.invalid/erlang.tar.gz";
+    let static_url = "https://example.invalid/erlang-static.tar.gz";
+    let releases = vec![release(normal_url, normal_sum, false), release(static_url, static_sum, true)];
+    (releases, [(normal_url, normal_bytes), (static_url, static_bytes)].into_iter().collect())
+}
+
+/// Installs `releases` into `tools` from `archives`: the result, and the URLs fetched.
+fn install_erlang(
+    releases: &[Release],
+    archives: &std::collections::HashMap<&'static str, Vec<u8>>,
+    tools: &Path,
+) -> (Result<(), Failure>, Vec<String>) {
+    let fetched = std::cell::RefCell::new(Vec::new());
+    let fetch = |url: &str, to: &Path| -> Result<(), Failure> {
+        fetched.borrow_mut().push(url.to_string());
+        Ok(fs::write(to, &archives[url])?)
+    };
+    let releases: Vec<&Release> = releases.iter().collect();
+    let result = install_into(&releases, tools, &fetch);
+    (result, fetched.into_inner())
+}
+
+#[test]
+fn an_erlang_that_does_not_start_gives_way_to_its_static_build() {
+    let dir = Scratch::new();
+    let (releases, archives) =
+        erlang_releases(&dir, "#!/bin/sh\necho 'version GLIBC_2.36 not found' >&2\nexit 1\n", "#!/bin/sh\necho static\n");
+    let tools = dir.join("tools");
+    let (result, fetched) = install_erlang(&releases, &archives, &tools);
+    result.unwrap();
+    assert_eq!(fetched, [releases[0].url, releases[1].url]);
+    with_folder(&tools, || {
+        with_system(Some("x86_64-linux-gnu"), || {
+            let erl = crate::language::tool_path("erl").expect("Erlang is installed");
+            assert_eq!(fs::read_to_string(erl).unwrap(), "#!/bin/sh\necho static\n");
+            assert!(static_erlang());
+        })
+    });
+}
+
+#[test]
+fn an_erlang_that_starts_never_downloads_its_static_build() {
+    let dir = Scratch::new();
+    let (releases, archives) = erlang_releases(&dir, "#!/bin/sh\necho normal\n", "#!/bin/sh\necho static\n");
+    let tools = dir.join("tools");
+    let (result, fetched) = install_erlang(&releases, &archives, &tools);
+    result.unwrap();
+    assert_eq!(fetched, [releases[0].url]);
+    with_folder(&tools, || {
+        with_system(Some("x86_64-linux-gnu"), || {
+            let erl = crate::language::tool_path("erl").expect("Erlang is installed");
+            assert_eq!(fs::read_to_string(erl).unwrap(), "#!/bin/sh\necho normal\n");
+            assert!(!static_erlang());
+        })
+    });
+}
+
+#[test]
+fn an_erlang_whose_builds_both_fail_names_both_reasons_and_installs_nothing() {
+    let dir = Scratch::new();
+    let (releases, archives) = erlang_releases(
+        &dir,
+        "#!/bin/sh\necho 'version GLIBC_2.36 not found' >&2\nexit 1\n",
+        "#!/bin/sh\necho 'Exec format error' >&2\nexit 1\n",
+    );
+    let tools = dir.join("tools");
+    let (result, _) = install_erlang(&releases, &archives, &tools);
+    assert_eq!(
+        result.unwrap_err().0,
+        "Erlang didn't start: version GLIBC_2.36 not found\nThe static Erlang build didn't start either: Exec format error"
+    );
+    assert_eq!(fs::read_dir(&tools).unwrap().count(), 0, "neither an install nor a download is left");
+    with_folder(&tools, || with_system(Some("x86_64-linux-gnu"), || assert_eq!(crate::language::tool_path("erl"), None)));
+}
+
+#[test]
+fn a_tool_that_started_is_not_run_again_until_it_changes() {
+    let dir = Scratch::new();
+    let runs = dir.join("runs");
+    let script = format!("#!/bin/sh\necho run >> '{}'\necho gleam 1.19.2\n", runs.display());
+    let (bytes, sum) = gleam_archive_running(&dir, &script);
+    let tools = dir.join("tools");
+    let fetch = |_: &str, to: &Path| -> Result<(), Failure> { Ok(fs::write(to, &bytes)?) };
+    let count = || fs::read_to_string(&runs).unwrap().lines().count();
+    install_into(&[&pinned_gleam(&sum)], &tools, &fetch).unwrap();
+    install_into(&[&pinned_gleam(&sum)], &tools, &fetch).unwrap();
+    assert_eq!(count(), 1, "the install's start check is remembered");
+    fs::write(install_folder(&tools, "gleam").join("gleam"), format!("{script}# changed\n")).unwrap();
+    install_into(&[&pinned_gleam(&sum)], &tools, &fetch).unwrap();
+    assert_eq!(count(), 2, "a changed program is run again");
+}
+
+/// A command whose NIF didn't load says why when Solace's Erlang is the
+/// static build, and is left as it was with the normal build.
+#[test]
+fn a_nif_that_does_not_load_names_the_static_build() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = crate::testing::project(&[("src/main.gleam", "pub fn main() { 1 }\n")]);
+    let v: toml::Value = "[commands]\nsuite={run=[\"gleam\",\"test\"]}".parse().unwrap();
+    let dir = Scratch::new();
+    let tools = dir.join("tools");
+    let reply = |static_build: bool| {
+        with_folder(&tools, || {
+            with_system(Some("x86_64-linux-gnu"), || {
+                for (program, script) in [
+                    (
+                        "gleam",
+                        "#!/bin/sh\necho 'runtime error: Erlang error' >&2\necho 'A function was called but it did not exist.' >&2\nexit 1\n",
+                    ),
+                    ("erl", "#!/bin/sh\n"),
+                ] {
+                    let path = program_folder(program).unwrap().join(program);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(&path, script).unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                let marker = install_folder(&tools, "erlang").join(STATIC_BUILD);
+                if static_build {
+                    fs::write(&marker, "").unwrap();
+                } else {
+                    let _ = fs::remove_file(&marker);
+                }
+                crate::testing::dispatch(&s, &v, &["run", "suite"], "").unwrap_or_else(|e| e.0)
+            })
+        })
+    };
+    let cause = "Solace is using the static Erlang build, which can't load C add-ons (NIFs).";
+    let fallback = reply(true);
+    assert!(fallback.contains("did not exist") && fallback.contains(cause), "{fallback}");
+    let normal = reply(false);
+    assert!(normal.contains("did not exist") && !normal.contains(cause), "{normal}");
+}
+
+/// Installs this computer's static Erlang and pinned Gleam into a scratch
+/// tools folder, over the network, and runs a Gleam project's Erlang tests
+/// with them; a NIF fails to load in the words `with_nif_cause` looks for.
+#[test]
+#[ignore = "downloads the pinned tools"]
+fn the_static_erlang_runs_gleam_tests() {
+    let dir = Scratch::new();
+    let tools = dir.join("tools");
+    let system = system().expect("a system Solace has downloads for");
+    let erlang = static_release("erlang", &system).expect("a static Erlang for this system");
+    install_into(&[erlang], &tools, &download).unwrap();
+    install_into(&[release("gleam", &system).unwrap()], &tools, &download).unwrap();
+    let s = crate::testing::project(&[
+        ("src/app.gleam", "pub fn double(n: Int) -> Int { n * 2 }\n"),
+        ("test/app_test.gleam", "import app\n\npub fn main() {\n  assert app.double(2) == 4\n}\n"),
+    ]);
+    with_folder(&tools, || {
+        assert!(static_erlang());
+        let (passed, output) = s.tool(&["test"]).unwrap();
+        assert!(passed, "{output}");
+        let nif = crate::testing::project(&[
+            ("src/app.gleam", "@external(erlang, \"app_nif\", \"hello\")\npub fn hello() -> Int\n"),
+            (
+                "src/app_nif.erl",
+                "-module(app_nif).\n-export([hello/0]).\n-on_load(init/0).\ninit() -> erlang:load_nif(\"/nonexistent/solace_nif\", 0).\nhello() -> erlang:nif_error(not_loaded).\n",
+            ),
+            ("test/app_test.gleam", "import app\n\npub fn main() {\n  assert app.hello() == 1\n}\n"),
+        ]);
+        let (passed, output) = nif.tool(&["test"]).unwrap();
+        assert!(!passed);
+        assert!(with_nif_cause(output).contains(NIF_CAUSE));
+    });
+}
+
+#[test]
+fn a_static_erlang_that_fails_to_download_names_both_reasons_and_installs_nothing() {
+    let dir = Scratch::new();
+    let (releases, archives) = erlang_releases(&dir, "#!/bin/sh\necho 'version GLIBC_2.36 not found' >&2\nexit 1\n", "#!/bin/sh\nexit 0\n");
+    let tools = dir.join("tools");
+    let fetch = |url: &str, to: &Path| -> Result<(), Failure> {
+        if url == releases[1].url {
+            return fail("curl: (6) Could not resolve host: github.com");
+        }
+        Ok(fs::write(to, &archives[url])?)
+    };
+    let releases: Vec<&Release> = releases.iter().collect();
+    let e = install_into(&releases, &tools, &fetch).unwrap_err();
+    assert_eq!(
+        e.0,
+        "Erlang didn't start: version GLIBC_2.36 not found\nCouldn't download Erlang: curl: (6) Could not resolve host: github.com"
+    );
+    assert_eq!(fs::read_dir(&tools).unwrap().count(), 0, "neither an install nor a download is left");
 }

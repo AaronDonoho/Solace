@@ -6,9 +6,10 @@ use std::fs;
 /// What a check reads from this computer, so tests can give their own answers.
 pub(crate) struct Probe<'a> {
     pub on_path: &'a dyn Fn(&str) -> bool,
-    pub output: &'a dyn Fn(&str, &[&str]) -> Option<String>,
+    pub output: &'a dyn Fn(&str, &[&str]) -> Result<String, String>,
     pub agent: &'a dyn Fn() -> agents::AgentCheck,
     pub sandbox: &'a dyn Fn() -> bool,
+    pub static_erlang: &'a dyn Fn() -> bool,
     pub platform: Platform,
 }
 
@@ -52,7 +53,11 @@ fn problem(p: &Probe, tool: Tool) -> Option<String> {
             if !(p.on_path)("gleam") {
                 return Some("Gleam formats, checks, tests and builds your projects.".into());
             }
-            match (p.output)("gleam", &["--version"]).and_then(|text| version(&text)) {
+            let text = match (p.output)("gleam", &["--version"]) {
+                Ok(text) => text,
+                Err(reason) => return Some(crate::tools::did_not_start("gleam", &reason)),
+            };
+            match version(&text) {
                 Some(v) if v >= (1, 18, 1) => None,
                 Some((major, minor, patch)) => Some(format!("Gleam {major}.{minor}.{patch} is too old; Solace needs 1.18.1 or newer.")),
                 None => Some("Solace couldn't read Gleam's version; it needs 1.18.1 or newer.".into()),
@@ -63,7 +68,11 @@ fn problem(p: &Probe, tool: Tool) -> Option<String> {
                 return Some("Gleam projects run on Erlang.".into());
             }
             let eval = "io:format(\"~s\",[erlang:system_info(otp_release)]),halt().";
-            match (p.output)("erl", &["-noshell", "-eval", eval]).and_then(|text| otp(&text)) {
+            let text = match (p.output)("erl", &["-noshell", "-eval", eval]) {
+                Ok(text) => text,
+                Err(reason) => return Some(crate::tools::did_not_start("erlang", &reason)),
+            };
+            match otp(&text) {
                 Some(n) if n >= 29 => None,
                 Some(n) => Some(format!("Erlang/OTP {n} is too old; Solace needs OTP 29 or newer.")),
                 None => Some("Solace couldn't read Erlang's version; it needs OTP 29 or newer.".into()),
@@ -95,6 +104,7 @@ fn problem(p: &Probe, tool: Tool) -> Option<String> {
 
 fn item(p: &Probe, tool: Tool) -> (Value, Vec<Step>) {
     let problem = problem(p, tool);
+    let notice = problem.is_none() && matches!(tool, Tool::Erlang) && (p.static_erlang)();
     let install = problem.is_some() && solace_installs(p.platform, tool);
     let steps = match problem.is_some() && !install {
         true => steps(p, tool),
@@ -102,6 +112,9 @@ fn item(p: &Probe, tool: Tool) -> (Value, Vec<Step>) {
     };
     let mut value = item_with(tool_id(tool), tool_label(tool), problem, steps.clone());
     value["install"] = json!(install);
+    if notice {
+        value["notice"] = json!(STATIC_ERLANG);
+    }
     (value, steps)
 }
 
@@ -209,12 +222,12 @@ mod tests {
         false
     }
 
-    fn nothing(_: &str, _: &[&str]) -> Option<String> {
-        None
+    fn nothing(_: &str, _: &[&str]) -> Result<String, String> {
+        Ok(String::new())
     }
 
-    fn current(_: &str, _: &[&str]) -> Option<String> {
-        Some("gleam 1.18.1 OTP 29".into())
+    fn current(_: &str, _: &[&str]) -> Result<String, String> {
+        Ok("gleam 1.18.1 OTP 29".into())
     }
 
     fn agent_yes() -> agents::AgentCheck {
@@ -226,7 +239,7 @@ mod tests {
     }
 
     fn probe(platform: Platform) -> Probe<'static> {
-        Probe { on_path: &yes, output: &current, agent: &agent_yes, sandbox: &sandbox_yes, platform }
+        Probe { on_path: &yes, output: &current, agent: &agent_yes, sandbox: &sandbox_yes, static_erlang: &normal_build, platform }
     }
 
     #[test]
@@ -243,7 +256,7 @@ mod tests {
 
     #[test]
     fn each_missing_tool_says_why_and_how_to_install_it() {
-        let p = Probe { on_path: &no, output: &nothing, agent: &agent_no, sandbox: &sandbox_no, platform: Platform::Arch };
+        let p = Probe { on_path: &no, output: &nothing, agent: &agent_no, sandbox: &sandbox_no, ..probe(Platform::Arch) };
         let items = items(&p);
         assert_eq!(items.len(), 5);
         for item in &items {
@@ -256,8 +269,8 @@ mod tests {
 
     #[test]
     fn an_old_gleam_names_both_versions() {
-        let old = |_: &str, _: &[&str]| Some("gleam 1.17.0".to_string());
-        let p = Probe { on_path: &yes, output: &old, agent: &agent_yes, sandbox: &sandbox_yes, platform: Platform::Macos };
+        let old = |_: &str, _: &[&str]| Ok::<_, String>("gleam 1.17.0".to_string());
+        let p = Probe { output: &old, ..probe(Platform::Macos) };
         let items = items(&p);
         let gleam = items.iter().find(|item| item["id"] == "gleam").unwrap();
         let why = gleam["why"].as_str().unwrap();
@@ -267,8 +280,8 @@ mod tests {
 
     #[test]
     fn an_old_erlang_names_both_versions() {
-        let old = |_: &str, _: &[&str]| Some("27".to_string());
-        let p = Probe { on_path: &yes, output: &old, agent: &agent_yes, sandbox: &sandbox_yes, platform: Platform::Macos };
+        let old = |_: &str, _: &[&str]| Ok::<_, String>("27".to_string());
+        let p = Probe { output: &old, ..probe(Platform::Macos) };
         let items = items(&p);
         let erlang = items.iter().find(|item| item["id"] == "erlang").unwrap();
         let why = erlang["why"].as_str().unwrap();
@@ -278,7 +291,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_version_is_reported() {
-        let p = Probe { on_path: &yes, output: &nothing, agent: &agent_yes, sandbox: &sandbox_yes, platform: Platform::Macos };
+        let p = Probe { output: &nothing, ..probe(Platform::Macos) };
         let items = items(&p);
         let gleam = items.iter().find(|item| item["id"] == "gleam").unwrap();
         assert!(gleam["why"].as_str().unwrap().contains("couldn't read"));
@@ -340,7 +353,7 @@ mod tests {
 
     #[test]
     fn a_signed_out_agent_says_which_one_and_how_to_sign_in() {
-        let p = Probe { on_path: &yes, output: &current, agent: &agent_signed_out, sandbox: &sandbox_yes, platform: Platform::Debian };
+        let p = Probe { agent: &agent_signed_out, ..probe(Platform::Debian) };
         let items = items(&p);
         let agent = items.iter().find(|item| item["id"] == "agent").unwrap();
         assert_eq!(agent["ok"], false);
@@ -355,7 +368,7 @@ mod tests {
     fn an_installed_but_blocked_bubblewrap_is_not_called_missing() {
         let only_bwrap = |program: &str| program == "bwrap";
         let blocked = || false;
-        let p = Probe { on_path: &only_bwrap, output: &current, agent: &agent_yes, sandbox: &blocked, platform: Platform::Debian };
+        let p = Probe { on_path: &only_bwrap, sandbox: &blocked, ..probe(Platform::Debian) };
         let items = items(&p);
         let bwrap = items.iter().find(|item| item["id"] == "bubblewrap").unwrap();
         let why = bwrap["why"].as_str().unwrap();
@@ -382,7 +395,7 @@ mod tests {
 
     #[test]
     fn missing_bubblewrap_names_what_it_protects() {
-        let p = Probe { on_path: &no, output: &current, agent: &agent_yes, sandbox: &sandbox_no, platform: Platform::Debian };
+        let p = Probe { on_path: &no, sandbox: &sandbox_no, ..probe(Platform::Debian) };
         let items = items(&p);
         let bwrap = items.iter().find(|item| item["id"] == "bubblewrap").unwrap();
         let why = bwrap["why"].as_str().unwrap();
@@ -393,7 +406,7 @@ mod tests {
 
     #[test]
     fn macos_without_homebrew_says_how_to_install_it() {
-        let p = Probe { on_path: &no, output: &nothing, agent: &agent_no, sandbox: &sandbox_no, platform: Platform::Macos };
+        let p = Probe { on_path: &no, output: &nothing, agent: &agent_no, sandbox: &sandbox_no, ..probe(Platform::Macos) };
         let items = items(&p);
         assert_eq!(items.len(), 5);
         let brew = &items[0];
@@ -412,7 +425,7 @@ mod tests {
     #[test]
     fn homebrew_is_not_asked_for_when_everything_else_passes() {
         let brew_missing = |program: &str| program != "brew";
-        let p = Probe { on_path: &brew_missing, output: &current, agent: &agent_yes, sandbox: &sandbox_yes, platform: Platform::Macos };
+        let p = Probe { on_path: &brew_missing, ..probe(Platform::Macos) };
         let mac = items(&p);
         assert_eq!(mac.len(), 4);
         assert!(!mac.iter().any(|item| item["id"] == "homebrew"));
@@ -422,8 +435,7 @@ mod tests {
     #[test]
     fn a_signed_out_agent_does_not_ask_for_homebrew() {
         let brew_missing = |program: &str| program != "brew";
-        let p =
-            Probe { on_path: &brew_missing, output: &current, agent: &agent_signed_out, sandbox: &sandbox_yes, platform: Platform::Macos };
+        let p = Probe { on_path: &brew_missing, agent: &agent_signed_out, ..probe(Platform::Macos) };
         let mac = items(&p);
         assert!(!mac.iter().any(|item| item["id"] == "homebrew"), "{mac:?}");
     }
@@ -448,7 +460,7 @@ mod tests {
     #[test]
     fn gleam_and_erlang_are_installed_by_solace() {
         for platform in [Platform::Macos, Platform::Debian, Platform::Arch, Platform::OtherLinux] {
-            let p = Probe { on_path: &no, output: &nothing, agent: &agent_yes, sandbox: &sandbox_yes, platform };
+            let p = Probe { on_path: &no, output: &nothing, ..probe(platform) };
             let items = items(&p);
             for id in ["gleam", "erlang"] {
                 let item = items.iter().find(|item| item["id"] == id).unwrap();
@@ -458,7 +470,7 @@ mod tests {
             let git = items.iter().find(|item| item["id"] == "git").unwrap();
             assert_eq!(git["install"], false, "{git}");
         }
-        let p = Probe { on_path: &no, output: &nothing, agent: &agent_yes, sandbox: &sandbox_yes, platform: Platform::Other };
+        let p = Probe { on_path: &no, output: &nothing, ..probe(Platform::Other) };
         let gleam = items(&p).into_iter().find(|item| item["id"] == "gleam").unwrap();
         assert_eq!(gleam["install"], false, "{gleam}");
         assert_eq!(gleam["steps"][0]["text"], "Install it from https://gleam.run/install/");
@@ -469,7 +481,7 @@ mod tests {
     #[test]
     fn a_system_with_no_download_gets_steps_instead_of_install() {
         for platform in [Platform::Debian, Platform::Arch, Platform::OtherLinux] {
-            let p = Probe { on_path: &no, output: &nothing, agent: &agent_yes, sandbox: &sandbox_yes, platform };
+            let p = Probe { on_path: &no, output: &nothing, ..probe(platform) };
             let items = crate::tools::with_system(Some("riscv64-linux-gnu"), || items(&p));
             for (id, text) in
                 [("gleam", "Install it from https://gleam.run/install/"), ("erlang", "Install it from https://www.erlang.org/downloads")]
@@ -479,6 +491,30 @@ mod tests {
                 assert_eq!(item["steps"][0]["text"], text, "{item}");
             }
         }
+    }
+
+    fn normal_build() -> bool {
+        false
+    }
+
+    fn static_build() -> bool {
+        true
+    }
+
+    /// A working static Erlang still passes, with a notice that it can't load
+    /// C add-ons; the normal build has none.
+    #[test]
+    fn the_checklist_says_when_the_static_erlang_build_is_in_use() {
+        let notice = |p: &Probe, id: &str| items(p).into_iter().find(|item| item["id"] == id).unwrap()["notice"].clone();
+        let fallback = Probe { static_erlang: &static_build, ..probe(Platform::Debian) };
+        let erlang = items(&fallback).into_iter().find(|item| item["id"] == "erlang").unwrap();
+        assert_eq!(erlang["ok"], true, "{erlang}");
+        assert_eq!(
+            notice(&fallback, "erlang"),
+            "using the static build, which runs on this Linux but can't load C add-ons (NIFs) from packages."
+        );
+        assert_eq!(notice(&fallback, "gleam"), Value::Null);
+        assert_eq!(notice(&probe(Platform::Debian), "erlang"), Value::Null);
     }
 
 
@@ -567,3 +603,5 @@ fn homebrew_steps() -> Vec<Step> {
 fn solace_installs(platform: Platform, tool: Tool) -> bool {
     matches!(tool, Tool::Gleam | Tool::Erlang) && platform != Platform::Other && crate::tools::downloadable(tool_id(tool))
 }
+
+const STATIC_ERLANG: &str = "using the static build, which runs on this Linux but can't load C add-ons (NIFs) from packages.";

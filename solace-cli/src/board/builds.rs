@@ -454,7 +454,8 @@ fn execute(top: &Path, id: &str, n: usize) -> Result<Outcome, Failure> {
     let _ = out_thread.join();
     let _ = err_thread.join();
     let text = flush(top, id, n, &path, &log);
-    Ok(Outcome { exit: status.and_then(|s| s.code()), ms: started.elapsed().as_millis() as u64, output: text, timed_out, stopped })
+    let output = crate::tools::with_nif_cause(text);
+    Ok(Outcome { exit: status.and_then(|s| s.code()), ms: started.elapsed().as_millis() as u64, output, timed_out, stopped })
 }
 
 fn drain(mut pipe: impl Read, log: Arc<Mutex<Log>>) {

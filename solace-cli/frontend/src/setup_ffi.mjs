@@ -14,7 +14,8 @@ export function recheck_setup(receive) {
 }
 
 // Solace installs one of its own tools (D-264); the reply is the fresh
-// checklist, or the error that says why it didn't install.
+// checklist, or the error that says why it didn't install. A request that
+// gets no answer at all is an empty reply.
 export function install_tool(tool, receive) {
   fetch('/setup/install', {
     method: 'POST',
@@ -23,7 +24,7 @@ export function install_tool(tool, receive) {
   })
     .then((response) => response.text().then((text) => (response.ok ? text : refusal(response.status, text))))
     .then(receive)
-    .catch((error) => receive(JSON.stringify({ message: String(error) })));
+    .catch(() => receive(''));
 }
 
 // An error reply, as a refusal with a message: its own, or its status.

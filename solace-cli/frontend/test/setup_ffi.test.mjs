@@ -53,6 +53,7 @@ test('an error reply is a refusal that names its status when it has no message',
     const said = '{"code":"E7001","message":"Couldn\'t download Erlang"}';
     expect(await install(reply(false, 400, said))).toBe(said);
     expect(await install(reply(true, 200, '{"items":[]}'))).toBe('{"items":[]}');
+    expect(await install(() => Promise.reject(new TypeError('Failed to fetch')))).toBe('');
   } finally {
     globalThis.fetch = original;
   }
