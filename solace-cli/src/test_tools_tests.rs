@@ -5,15 +5,7 @@ use std::fs;
 /// A `tool` in `root`'s `bin/` that prints `version`; the folder it is in.
 fn fake_tool(root: &Path, tool: &str, version: &str) -> std::path::PathBuf {
     let path = root.join("bin").join(tool);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, format!("#!/bin/sh\necho {version}\n")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).unwrap();
-    }
+    crate::testing::write_program(&path, &format!("#!/bin/sh\necho {version}\n"));
     root.join("bin")
 }
 

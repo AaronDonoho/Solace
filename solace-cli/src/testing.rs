@@ -136,3 +136,29 @@ pub(crate) fn with_tools_elsewhere<T>(f: impl FnOnce() -> T) -> (T, bool) {
 pub(crate) fn dispatch(s: &Store, v: &toml::Value, args: &[&str], text: &str) -> Out {
     crate::lockdown::dispatch(s, v, args, &mut || Ok(text.into()), None, 10_000).unwrap()
 }
+
+/// Writes `script` as a program at `path`, ready to run. A child process writes
+/// it: a file this process held open for writing could be inherited by another
+/// test's new process, and Linux refuses to run a file open for writing.
+pub(crate) fn write_program(path: &Path, script: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let status = std::process::Command::new("sh")
+        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not write {}", path.display());
+}
+
+/// A Gleam project whose `main` and test call a NIF that can't load.
+pub(crate) fn nif_project() -> Project {
+    project(&[
+        ("src/app.gleam", "@external(erlang, \"app_nif\", \"hello\")\npub fn hello() -> Int\n\npub fn main() {\n  hello()\n}\n"),
+        (
+            "src/app_nif.erl",
+            "-module(app_nif).\n-export([hello/0]).\n-on_load(init/0).\ninit() -> erlang:load_nif(\"/nonexistent/solace_nif\", 0).\nhello() -> erlang:nif_error(not_loaded).\n",
+        ),
+        ("test/app_test.gleam", "import app\n\npub fn main() {\n  assert app.hello() == 1\n}\n"),
+    ])
+}

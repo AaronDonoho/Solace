@@ -722,15 +722,12 @@ fn the_checklist_installs_only_gleam_and_erlang() {
 /// and an Erlang it hasn't installed yet offers Install.
 #[test]
 fn a_tool_solace_installed_passes_the_checklist() {
-    use std::os::unix::fs::PermissionsExt;
     let top = crate::testing::Scratch::new();
     let tools = top.join("tools");
     let board = std::sync::Arc::new(Board::new(top.to_path_buf(), 0));
     let setup = crate::tools::with_folder(&tools, || {
         let gleam = crate::tools::program_folder("gleam").unwrap().join("gleam");
-        fs::create_dir_all(gleam.parent().unwrap()).unwrap();
-        fs::write(&gleam, "#!/bin/sh\necho gleam 1.19.2\n").unwrap();
-        fs::set_permissions(&gleam, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testing::write_program(&gleam, "#!/bin/sh\necho gleam 1.19.2\n");
         board.projects_api("GET", "/setup", &json!({})).unwrap()
     });
     let item = |id: &str| setup["items"].as_array().unwrap().iter().find(|item| item["id"] == id).cloned().unwrap();
@@ -819,15 +816,12 @@ fn a_tasks_dependents_need_a_known_task() {
 /// working, and the checklist gives the reason it said.
 #[test]
 fn a_tool_solace_cannot_start_fails_the_checklist() {
-    use std::os::unix::fs::PermissionsExt;
     let top = crate::testing::Scratch::new();
     let tools = top.join("tools");
     let board = std::sync::Arc::new(Board::new(top.to_path_buf(), 0));
     let setup = crate::tools::with_folder(&tools, || {
         let gleam = crate::tools::program_folder("gleam").unwrap().join("gleam");
-        fs::create_dir_all(gleam.parent().unwrap()).unwrap();
-        fs::write(&gleam, "#!/bin/sh\necho 'version GLIBC_2.36 not found' >&2\nexit 1\n").unwrap();
-        fs::set_permissions(&gleam, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testing::write_program(&gleam, "#!/bin/sh\necho 'version GLIBC_2.36 not found' >&2\nexit 1\n");
         board.projects_api("GET", "/setup", &json!({})).unwrap()
     });
     let gleam = setup["items"].as_array().unwrap().iter().find(|item| item["id"] == "gleam").cloned().unwrap();

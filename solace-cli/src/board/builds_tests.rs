@@ -514,3 +514,95 @@ fn a_build_with_a_refused_version_runs_no_step() {
     assert!(!root.join("app/ran").exists());
     assert!(listed(&root).is_empty());
 }
+
+/// Runs a build whose one step is `command` to its end on this thread, where a
+/// test's tools folder applies: the step, its saved log and the log sent while
+/// it ran.
+fn built(top: &Path, command: &[&str]) -> (Value, String, String) {
+    let _serial = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let id = crate::unique_id();
+    let step = json!({"project":".","name":"a","command":command,"timeout":60,"state":"waiting","exitCode":Value::Null,"duration":0});
+    save(top, &json!({"id": id, "state": "running", "startedAt": 1, "endedAt": Value::Null, "steps": [step]})).unwrap();
+    RUNS.lock().unwrap().insert(id.clone(), Arc::new(Mutex::new(None)));
+    run(top.to_path_buf(), id.clone(), vec![]);
+    let db = crate::tasks::events(top).unwrap();
+    let mut rows = db.prepare("SELECT data FROM events ORDER BY seq").unwrap();
+    let sent = rows
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|data| serde_json::from_str::<Value>(&data.unwrap()).unwrap())
+        .filter(|event| event["buildLog"]["id"] == id)
+        .map(|event| event["buildLog"]["text"].as_str().unwrap().to_string())
+        .collect();
+    (get(top, &id).unwrap()["steps"][0].clone(), step_log(top, &id, "0").unwrap(), sent)
+}
+
+/// `built` for a shell `script`, with Solace's Erlang its static or its normal build.
+fn built_with_erlang(static_build: bool, script: &str) -> (Value, String, String) {
+    let dir = Scratch::new();
+    let tools = dir.join("tools");
+    crate::tools::mark_static_erlang(&tools, static_build);
+    crate::tools::with_folder(&tools, || crate::tools::with_system(Some("x86_64-linux-gnu"), || built(&dir, &["sh", "-c", script])))
+}
+
+const SEVEN_ERRORS: &str = "for i in 1 2 3 4 5 6 7; do echo \"error $i\"; done";
+
+const STATIC_ERLANG_CAUSE: &str = "Solace is using the static Erlang build, which can't load C add-ons (NIFs).";
+
+/// D-264: the cause is in the summary, the saved log and the live log, also
+/// when the message comes in two parts or later output pushes it out of the log.
+#[test]
+fn a_failed_step_names_the_static_erlang_when_a_nif_does_not_load() {
+    for rest in [
+        "echo 'A function was called but it did not exist.'",
+        "printf 'A function was called but '; sleep 0.2; echo 'it did not exist.'",
+        "echo 'A function was called but it did not exist.'; head -c 70000 /dev/zero | tr '\\0' x",
+    ] {
+        let (step, saved, sent) = built_with_erlang(true, &format!("{SEVEN_ERRORS}; {rest}; exit 1"));
+        assert_eq!(step["state"], "failed", "{rest}");
+        let lines = step["summary"]["lines"].as_array().unwrap();
+        assert_eq!(lines.iter().filter(|line| *line == STATIC_ERLANG_CAUSE).count(), 1, "{rest}");
+        for log in [&saved, &sent] {
+            assert!(log.ends_with(&format!("\n{STATIC_ERLANG_CAUSE}\n")), "{rest}");
+            assert_eq!(log.matches(STATIC_ERLANG_CAUSE).count(), 1, "{rest}");
+        }
+    }
+}
+
+/// The normal Erlang, a failure that isn't a NIF's and a step that passes.
+#[test]
+fn other_steps_keep_their_summary_and_log() {
+    let nif = "echo 'A function was called but it did not exist.'";
+    let errors = "error 1\nerror 2\nerror 3\nerror 4\nerror 5\nerror 6\nerror 7\n";
+    let nif_log = format!("{errors}A function was called but it did not exist.\n");
+    let first_errors = json!(["error 1", "error 2", "error 3", "error 4", "error 5"]);
+    for (static_build, script, state, log, lines) in [
+        (false, format!("{SEVEN_ERRORS}; {nif}; exit 1"), "failed", nif_log.as_str(), first_errors.clone()),
+        (true, format!("{SEVEN_ERRORS}; exit 1"), "failed", errors, first_errors),
+        (true, format!("{SEVEN_ERRORS}; {nif}"), "passed", nif_log.as_str(), Value::Null),
+    ] {
+        let (step, saved, sent) = built_with_erlang(static_build, &script);
+        assert_eq!(step["state"], state, "{script}");
+        assert_eq!(step["summary"]["lines"], lines, "{script}");
+        assert_eq!((saved.as_str(), sent.as_str()), (log, log), "{script}");
+    }
+}
+
+/// `gleam run` and `gleam test` as build steps, on this computer's real static Erlang.
+#[test]
+#[ignore = "downloads the pinned tools"]
+fn a_build_on_the_static_erlang_names_a_nif_that_does_not_load() {
+    let dir = Scratch::new();
+    let tools = dir.join("tools");
+    crate::tools::install_with_static_erlang(&tools);
+    let project = crate::testing::nif_project();
+    crate::tools::with_folder(&tools, || {
+        for command in ["run", "test"] {
+            let (step, saved, sent) = built(&project.root, &["gleam", command]);
+            assert_eq!(step["state"], "failed", "{saved}");
+            assert!(step["summary"]["lines"].as_array().unwrap().contains(&json!(STATIC_ERLANG_CAUSE)), "{step}\n{saved}");
+            assert!(saved.ends_with(&format!("\n{STATIC_ERLANG_CAUSE}\n")), "{saved}");
+            assert!(sent.ends_with(&format!("\n{STATIC_ERLANG_CAUSE}\n")), "{sent}");
+        }
+    });
+}

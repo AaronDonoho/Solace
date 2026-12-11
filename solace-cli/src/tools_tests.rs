@@ -215,14 +215,11 @@ fn a_tool_that_does_not_start_is_not_installed() {
 
 #[test]
 fn an_installed_tool_that_does_not_start_is_installed_again() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = Scratch::new();
     let (bytes, sum) = gleam_archive(&dir);
     let tools = dir.join("tools");
     let gleam = install_folder(&tools, "gleam").join("gleam");
-    fs::create_dir_all(gleam.parent().unwrap()).unwrap();
-    fs::write(&gleam, "#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&gleam, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testing::write_program(&gleam, "#!/bin/sh\nexit 1\n");
     let fetch = |_: &str, to: &Path| -> Result<(), Failure> { Ok(fs::write(to, &bytes)?) };
     install_into(&[&pinned_gleam(&sum)], &tools, &fetch).unwrap();
     assert_eq!(fs::read_to_string(&gleam).unwrap(), "#!/bin/sh\necho gleam 1.19.2\n");
@@ -343,7 +340,7 @@ fn a_tool_that_started_is_not_run_again_until_it_changes() {
     install_into(&[&pinned_gleam(&sum)], &tools, &fetch).unwrap();
     install_into(&[&pinned_gleam(&sum)], &tools, &fetch).unwrap();
     assert_eq!(count(), 1, "the install's start check is remembered");
-    fs::write(install_folder(&tools, "gleam").join("gleam"), format!("{script}# changed\n")).unwrap();
+    crate::testing::write_program(&install_folder(&tools, "gleam").join("gleam"), &format!("{script}# changed\n"));
     install_into(&[&pinned_gleam(&sum)], &tools, &fetch).unwrap();
     assert_eq!(count(), 2, "a changed program is run again");
 }
@@ -352,7 +349,6 @@ fn a_tool_that_started_is_not_run_again_until_it_changes() {
 /// static build, and is left as it was with the normal build.
 #[test]
 fn a_nif_that_does_not_load_names_the_static_build() {
-    use std::os::unix::fs::PermissionsExt;
     let s = crate::testing::project(&[("src/main.gleam", "pub fn main() { 1 }\n")]);
     let v: toml::Value = "[commands]\nsuite={run=[\"gleam\",\"test\"]}".parse().unwrap();
     let dir = Scratch::new();
@@ -367,17 +363,9 @@ fn a_nif_that_does_not_load_names_the_static_build() {
                     ),
                     ("erl", "#!/bin/sh\n"),
                 ] {
-                    let path = program_folder(program).unwrap().join(program);
-                    fs::create_dir_all(path.parent().unwrap()).unwrap();
-                    fs::write(&path, script).unwrap();
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                    crate::testing::write_program(&program_folder(program).unwrap().join(program), script);
                 }
-                let marker = install_folder(&tools, "erlang").join(STATIC_BUILD);
-                if static_build {
-                    fs::write(&marker, "").unwrap();
-                } else {
-                    let _ = fs::remove_file(&marker);
-                }
+                mark_static_erlang(&tools, static_build);
                 crate::testing::dispatch(&s, &v, &["run", "suite"], "").unwrap_or_else(|e| e.0)
             })
         })
@@ -397,10 +385,7 @@ fn a_nif_that_does_not_load_names_the_static_build() {
 fn the_static_erlang_runs_gleam_tests() {
     let dir = Scratch::new();
     let tools = dir.join("tools");
-    let system = system().expect("a system Solace has downloads for");
-    let erlang = static_release("erlang", &system).expect("a static Erlang for this system");
-    install_into(&[erlang], &tools, &download).unwrap();
-    install_into(&[release("gleam", &system).unwrap()], &tools, &download).unwrap();
+    install_with_static_erlang(&tools);
     let s = crate::testing::project(&[
         ("src/app.gleam", "pub fn double(n: Int) -> Int { n * 2 }\n"),
         ("test/app_test.gleam", "import app\n\npub fn main() {\n  assert app.double(2) == 4\n}\n"),
@@ -409,15 +394,7 @@ fn the_static_erlang_runs_gleam_tests() {
         assert!(static_erlang());
         let (passed, output) = s.tool(&["test"]).unwrap();
         assert!(passed, "{output}");
-        let nif = crate::testing::project(&[
-            ("src/app.gleam", "@external(erlang, \"app_nif\", \"hello\")\npub fn hello() -> Int\n"),
-            (
-                "src/app_nif.erl",
-                "-module(app_nif).\n-export([hello/0]).\n-on_load(init/0).\ninit() -> erlang:load_nif(\"/nonexistent/solace_nif\", 0).\nhello() -> erlang:nif_error(not_loaded).\n",
-            ),
-            ("test/app_test.gleam", "import app\n\npub fn main() {\n  assert app.hello() == 1\n}\n"),
-        ]);
-        let (passed, output) = nif.tool(&["test"]).unwrap();
+        let (passed, output) = crate::testing::nif_project().tool(&["test"]).unwrap();
         assert!(!passed);
         assert!(with_nif_cause(output).contains(NIF_CAUSE));
     });

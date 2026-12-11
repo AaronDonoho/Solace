@@ -2438,10 +2438,8 @@ fn a_failing_dependent_test_fails_the_test_reply_and_names_its_project() {
 fn fake_gleam(root: &Scratch) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let path = root.join("bin/gleam");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
+        crate::testing::write_program(
             &path,
             r#"#!/bin/sh
 if [ "$1" != "test" ]; then
@@ -2474,11 +2472,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).unwrap();
+        );
     }
 }
 

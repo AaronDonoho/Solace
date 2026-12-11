@@ -1,5 +1,5 @@
 {
-  "output": "7c4db3379c3ad9cfd10851217a36539299a360559eb9f10bc7e2ce820c4bd80f",
+  "output": "7f37723fcb88c01ae3dff3bcf8b979cfcb5ba3a764f836face08c45722068c4c",
   "sources": {
     "solace-cli/board/bun.lock": "ae2ed506aae2aa2bb0e34e57766502b3bc7fe9e36dc1de14aba840b38bd576ef",
     "solace-cli/board/gleam.toml": "8b84539c82f6f82c89ddf84cae7c5d9fac43c46127d7cb857f2d233cf9fc6892",
@@ -30,7 +30,7 @@
     "solace-cli/frontend/gleam.toml": "60044531d04b602acace365ebce3f1ef153c5fd36f79cec02f6dfca55d67fe50",
     "solace-cli/frontend/manifest.toml": "d9d6f34b2dddbc08bd36bd830e2c27348581f235d5f3466d3f2304c700ab56a7",
     "solace-cli/frontend/package.json": "9326ba4ab7bf18bf01158eaab8a28f76fa2bdeb7774dc18c48eb91267bcf4d30",
-    "solace-cli/frontend/src": "c682668677e83bdf47d7e0a6c89903463961ae523421ec3187d48ebae7c5de7b",
+    "solace-cli/frontend/src": "0136bde0dec7fc5c50ffed8501df01210621497a82224ceae3fcdc0756e232ae",
     "solace-cli/migration/bun.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "solace-cli/migration/gleam.toml": "0fa4256cee9c38259d317f60f4891c086e3feef7f9ceee30ba88df9fd33009b2",
     "solace-cli/migration/manifest.toml": "6cdef6da03ec6d8549fd8e9e1b03cce95312d1a05d9b35fdb53f3badbad03968",

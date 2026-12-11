@@ -472,15 +472,44 @@ pub(crate) fn static_erlang() -> bool {
     pinned("erlang").is_some() && folder().is_some_and(|f| install_folder(&f, "erlang").join(STATIC_BUILD).is_file())
 }
 
-const NIF_CAUSE: &str = "Solace is using the static Erlang build, which can't load C add-ons (NIFs).";
+pub(crate) const NIF_CAUSE: &str = "Solace is using the static Erlang build, which can't load C add-ons (NIFs).";
 
 /// A command's `output`, followed by why when it shows a NIF that didn't load
-/// while Solace's Erlang is the static build. Gleam reports a module whose NIF
-/// didn't load only as a call to a function that doesn't exist.
+/// while Solace's Erlang is the static build.
 pub(crate) fn with_nif_cause(output: String) -> String {
-    let failed = ["Failed to load NIF library", "A function was called but it did not exist"];
-    if failed.iter().any(|text| output.contains(text)) && static_erlang() {
+    if shows_nif_failure(&output) && static_erlang() {
         return format!("{output}\n{NIF_CAUSE}");
     }
     output
+}
+
+/// What a command prints when a NIF didn't load. Gleam reports a module whose
+/// NIF didn't load only as a call to a function that doesn't exist.
+pub(crate) const NIF_FAILURES: [&str; 2] = ["Failed to load NIF library", "A function was called but it did not exist"];
+
+/// Whether a command's `output` shows a NIF that didn't load.
+pub(crate) fn shows_nif_failure(output: &str) -> bool {
+    NIF_FAILURES.iter().any(|text| output.contains(text))
+}
+
+/// Marks the Erlang in tools folder `folder` as the static build, or as the normal one.
+#[cfg(test)]
+pub(crate) fn mark_static_erlang(folder: &Path, static_build: bool) {
+    let install = install_folder(folder, "erlang");
+    fs::create_dir_all(&install).unwrap();
+    let marker = install.join(STATIC_BUILD);
+    if static_build {
+        fs::write(&marker, "").unwrap();
+    } else {
+        let _ = fs::remove_file(&marker);
+    }
+}
+
+/// Installs this computer's static Erlang and pinned Gleam into `folder`, over the network.
+#[cfg(test)]
+pub(crate) fn install_with_static_erlang(folder: &Path) {
+    let system = system().expect("a system Solace has downloads for");
+    let erlang = static_release("erlang", &system).expect("a static Erlang for this system");
+    install_into(&[erlang], folder, &download).unwrap();
+    install_into(&[release("gleam", &system).unwrap()], folder, &download).unwrap();
 }

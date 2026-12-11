@@ -169,7 +169,8 @@ pub fn installed(items: List(Item), id: String, reply: String) -> List(Item) {
       list.map(items, fn(item) {
         case item.id == id {
           True ->
-            Item(..item, error: install_failure(item, reply), installing: False)
+            Item(..item, installing: False)
+            |> with_install_error(install_failure(item, reply))
           False -> item
         }
       })
@@ -200,7 +201,9 @@ fn install_failure(item: Item, reply: String) -> String {
 pub fn reloaded(items: List(Item), fresh: List(Item)) -> List(Item) {
   list.map(fresh, fn(item) {
     case list.find(items, fn(old) { old.id == item.id }) {
-      Ok(old) -> Item(..item, installing: old.installing, error: old.error)
+      Ok(old) ->
+        Item(..item, installing: old.installing)
+        |> with_install_error(old.error)
       Error(_) -> item
     }
   })
@@ -224,5 +227,13 @@ fn install_error(item: Item) -> Element(msg) {
         [attribute.class("setup-error"), attribute.attribute("role", "alert")],
         [html.text(error)],
       )
+  }
+}
+
+/// `item` with why its install failed; a tool that works shows no install error.
+fn with_install_error(item: Item, error: String) -> Item {
+  case item.ok {
+    True -> item
+    False -> Item(..item, error:)
   }
 }

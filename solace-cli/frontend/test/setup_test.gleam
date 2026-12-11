@@ -391,3 +391,35 @@ pub fn the_checklist_shows_the_static_erlang_build_in_use_test() {
   assert !string.contains(page, "Required</span>")
   assert !string.contains(page, ">Install</button>")
 }
+
+pub fn a_tool_that_works_shows_no_install_error_whichever_reply_comes_first_test() {
+  let missing =
+    "{\"items\":[{\"id\":\"erlang\",\"label\":\"Erlang/OTP\",\"ok\":false,\"why\":\"Gleam projects run on Erlang.\",\"steps\":[],\"install\":true}]}"
+  let working =
+    "{\"items\":[{\"id\":\"erlang\",\"label\":\"Erlang/OTP\",\"ok\":true,\"why\":\"\",\"steps\":[],\"install\":false,\"notice\":\"using the static build\"}]}"
+  let assert Ok(items) = setup.decode(missing)
+  let model =
+    frontend.Model(
+      frontend.Board,
+      [frontend.Board],
+      frontend.no_focus,
+      [],
+      [],
+      0,
+      items,
+    )
+  let dropped = frontend.ToolInstalled("erlang", "")
+  let loaded = frontend.SetupLoaded(working)
+  list.each([[dropped, loaded], [loaded, dropped]], fn(replies) {
+    let #(model, _) = frontend.update(model, frontend.InstallTool("erlang"))
+    let model =
+      list.fold(replies, model, fn(model, reply) {
+        frontend.update(model, reply).0
+      })
+    let page = element.to_string(frontend.view(model))
+    assert string.contains(page, "using the static build")
+    assert !string.contains(page, "role=\"alert\"")
+    assert !string.contains(page, "Try again")
+    assert list.all(model.setup, fn(item) { !item.installing })
+  })
+}

@@ -1159,21 +1159,18 @@ fn a_failed_run_keeps_its_last_usage() {
 /// The checklist's Gleam and Erlang checks run a program again only once it changes.
 #[test]
 fn the_checklist_runs_a_tool_that_started_once() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = testing::Scratch::new();
     let runs = dir.join("runs");
     crate::tools::with_folder(&dir.join("tools"), || {
         crate::tools::with_system(Some("x86_64-linux-gnu"), || {
             let gleam = crate::tools::program_folder("gleam").unwrap().join("gleam");
-            fs::create_dir_all(gleam.parent().unwrap()).unwrap();
             let script = format!("#!/bin/sh\necho run >> '{}'\necho gleam 1.19.2\n", runs.display());
-            fs::write(&gleam, &script).unwrap();
-            fs::set_permissions(&gleam, fs::Permissions::from_mode(0o755)).unwrap();
+            testing::write_program(&gleam, &script);
             let count = || fs::read_to_string(&runs).unwrap().lines().count();
             assert_eq!(agents::command_output("gleam", &["--version"]).unwrap(), "gleam 1.19.2\n");
             assert_eq!(agents::command_output("gleam", &["--version"]).unwrap(), "gleam 1.19.2\n");
             assert_eq!(count(), 1);
-            fs::write(&gleam, format!("{script}# changed\n")).unwrap();
+            testing::write_program(&gleam, &format!("{script}# changed\n"));
             agents::command_output("gleam", &["--version"]).unwrap();
             assert_eq!(count(), 2);
         })
