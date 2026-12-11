@@ -1949,7 +1949,7 @@ fn a_rust_extract_to_project_in_a_task_leaves_no_open_change() {
 
 #[test]
 fn reference_hash() {
-    assert_eq!(sha256(REFERENCE.as_bytes()), "6bafc4e5433bf9df78301a735cece907a2ccbfa32d665b2f9d049e6188e69ebc");
+    assert_eq!(sha256(REFERENCE.as_bytes()), "addbd9e3f814bc51e8a239f4df50845098932bfc43bcd23045128304fb0c42f4");
 }
 
 #[test]
@@ -2438,10 +2438,8 @@ fn a_failing_dependent_test_fails_the_test_reply_and_names_its_project() {
 fn fake_gleam(root: &Scratch) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let path = root.join("bin/gleam");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
+        crate::testing::write_program(
             &path,
             r#"#!/bin/sh
 if [ "$1" != "test" ]; then
@@ -2474,11 +2472,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).unwrap();
+        );
     }
 }
 

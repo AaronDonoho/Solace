@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\n`scripts/setup-ubuntu.sh` runs with `set -euo pipefail`. In the \"Pilot build\" step, lines 66–67 (`gleam=$(ls -d \"$tools\"/gleam-*/gleam ... )` and the matching `erl_bin` line) fail when Solace's tools folder doesn't exist yet, which is always the case on a new computer. The script then exits with no message, so the \"skipped\" line never prints and the `--app` steps never run.\n\nAlso on line 69, a failed pilot build (`gleam test >/dev/null 2>&1 && echo \"built\"`) prints nothing.\n\nFrom Aaron's review of PR #2 (item 3).\n\n## Change\n- Add `|| true` to lines 66 and 67, so a missing tools folder gives an empty value.\n- When the pilot build fails, print a clear one-line message that says it failed, instead of nothing.\n\n## Done when\n- On a computer without Solace's tools folder, the script prints the existing \"skipped: install Gleam and Erlang…\" line and continues, including the `--app` steps when `--app` is given.\n- A failing pilot build prints the failure line, and the script doesn't end silently.",
+  "closedTime": 1796367264,
+  "column": "complete",
+  "createdTime": 1796367172,
+  "dependsOn": [],
+  "feature": null,
+  "home": ".",
+  "id": "d7ee9bef3c860438",
+  "links": [],
+  "milestone": null,
+  "rank": 399.0,
+  "scope": [
+    "."
+  ],
+  "title": "setup script: don't stop silently on a new computer"
+}

@@ -1,0 +1,19 @@
+{
+  "archivedTime": null,
+  "body": "Minor, non-blocking findings from reviews, one note each, filed when the reviewed task was completed.",
+  "closedTime": null,
+  "column": "planning",
+  "createdTime": 1796859327,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-cli",
+  "id": "a5dccabe856c26a4",
+  "links": [],
+  "milestone": null,
+  "rank": 478.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "techDebt": true,
+  "title": "strategy: active run dropped, proposals refused"
+}

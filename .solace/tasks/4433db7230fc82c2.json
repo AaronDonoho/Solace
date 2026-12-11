@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nD-263 says solace-cli's tests need \"Gleam, and Node 19 or newer\". Since task:1f49b71f50451044, solace-cli's `solace.toml` checks Node only for the `versions::` tests (the only tests that run npm), so the sentence is wrong. Aaron asked for it to be reworded in PR #2 (Dec 5). A Strategy-page `strategy decision` can't be sent (task:4fbb1e8c3bb0c883 was closed without a fix), so this task proposes the change as a board-task decision, the way D-264 was changed.\n\n## Change\nPropose a change to D-263 (`## D-263 A test run checks the tools its tests need first`) for the human to approve. The record otherwise stays word for word:\n- Replace \"(solace-cli: Gleam, and Node 19 or newer)\" with \"(solace-cli: Gleam for every test, and Node 19 or newer only for the `versions::` tests, which run npm)\".\n- End the Why line with: \"solace-cli's Node entry was narrowed to the npm tests, as agreed with Aaron in PR #2.\"\n\nNo code changes.\n\n## Done when\nThe human has approved the change and `DECISIONS.md` shows the new wording for D-263.",
+  "closedTime": 1796859658,
+  "column": "complete",
+  "createdTime": 1796859462,
+  "dependsOn": [],
+  "feature": null,
+  "home": ".",
+  "id": "4433db7230fc82c2",
+  "links": [],
+  "milestone": null,
+  "rank": 400.0,
+  "scope": [
+    "."
+  ],
+  "title": "decisions: reword D-263 for Node"
+}

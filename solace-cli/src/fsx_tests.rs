@@ -77,3 +77,24 @@ fn a_copy_with_the_same_contents_takes_the_source_time() {
     assert_eq!(std::fs::read_to_string(&to).unwrap(), "one\n");
     assert_eq!(std::fs::metadata(&to).unwrap().modified().unwrap(), source);
 }
+
+#[test]
+fn overlapping_replacements_leave_one_whole_file() {
+    let root = crate::testing::Scratch::new();
+    let dir = root.join("runs");
+    let writers: Vec<_> = (0..8usize)
+        .map(|n| {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let bytes = vec![b'a' + n as u8; 1000 * (n + 1)];
+                (0..50).map(|_| replace_bytes(&dir, "r.json", &bytes)).collect::<Result<Vec<()>, _>>()
+            })
+        })
+        .collect();
+    for w in writers {
+        assert!(w.join().unwrap().is_ok());
+    }
+    let left = std::fs::read(dir.join("r.json")).unwrap();
+    assert!(left.iter().all(|b| *b == left[0]) && left.len() == 1000 * (left[0] - b'a' + 1) as usize);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}

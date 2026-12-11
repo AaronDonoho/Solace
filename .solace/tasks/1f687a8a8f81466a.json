@@ -1,0 +1,20 @@
+{
+  "archivedTime": null,
+  "body": "Minor, non-blocking findings from reviews, one note each, filed when the reviewed task was completed.",
+  "closedTime": null,
+  "column": "planning",
+  "createdTime": 1796858263,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-cli",
+  "id": "1f687a8a8f81466a",
+  "links": [],
+  "milestone": null,
+  "rank": 477.0,
+  "scope": [
+    "solace-cli",
+    "solace-cli/frontend"
+  ],
+  "techDebt": true,
+  "title": "tools: static Erlang when the normal build won't start"
+}

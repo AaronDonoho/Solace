@@ -525,7 +525,7 @@ fn after(line: &str, marker: &str) -> Option<String> {
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /// A time in seconds since the epoch, as a reset reads: "Oct 9, 2025 8:53 AM (UTC)".
-fn utc_text(t: u64) -> String {
+pub(crate) fn utc_text(t: u64) -> String {
     let (y, m, d) = civil((t / 86400) as i64);
     let s = t % 86400;
     let (h, min) = (s / 3600, s % 3600 / 60);
@@ -1278,7 +1278,8 @@ pub(super) fn check_now() -> AgentCheck {
     AgentCheck::SignedOut { name: k.name, label: k.label }
 }
 
-/// Every check, run now: nothing is cached, so **Check again** sees a newly installed tool.
+/// Every check, run now. Gleam and Erlang run again only once their programs
+/// change, so **Check again** still sees a newly installed tool.
 pub(crate) fn check() -> Value {
     let platform = platform();
     json!({
@@ -1288,19 +1289,16 @@ pub(crate) fn check() -> Value {
             output: &command_output,
             agent: &check_now,
             sandbox: &crate::migrate::sandbox_works,
+            static_erlang: &crate::tools::static_erlang,
             platform,
         }),
     })
 }
 
-fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    Some(text)
+fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
+    let mut cmd = Command::new(crate::language::program(program).map_err(|e| e.0)?);
+    crate::tools::put_on_path(&mut cmd);
+    crate::tools::remembered(cmd.args(args))
 }
 
 /// Asks every kind for its models now: the server's startup refresh.

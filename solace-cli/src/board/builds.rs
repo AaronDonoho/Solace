@@ -58,12 +58,20 @@ struct Outcome {
 struct Log {
     cap: VecDeque<u8>,
     pending: String,
+    /// Whether the output has shown a NIF that didn't load, even in a part no longer kept.
+    nif_failed: bool,
 }
 
 impl Log {
     fn push(&mut self, bytes: &[u8]) {
         let text = crate::diagnostics::strip_ansi(&String::from_utf8_lossy(bytes));
         self.cap.extend(text.bytes());
+        if !self.nif_failed {
+            let split = crate::tools::NIF_FAILURES.iter().map(|text| text.len()).max().unwrap_or(0);
+            let from = self.cap.len().saturating_sub(text.len() + split);
+            let recent: Vec<u8> = self.cap.range(from..).copied().collect();
+            self.nif_failed = crate::tools::shows_nif_failure(&String::from_utf8_lossy(&recent));
+        }
         while self.cap.len() > LOG_CAP {
             self.cap.pop_front();
         }
@@ -80,6 +88,15 @@ impl Log {
 
     fn take_pending(&mut self) -> String {
         std::mem::take(&mut self.pending)
+    }
+
+    /// Ends a failed step's log with why, when a NIF didn't load on the static Erlang.
+    fn explain_nif_failure(&mut self) {
+        if !self.nif_failed || !crate::tools::static_erlang() {
+            return;
+        }
+        let newline = if self.cap.back() == Some(&b'\n') { "" } else { "\n" };
+        self.push(format!("{newline}{}\n", crate::tools::NIF_CAUSE).as_bytes());
     }
 }
 
@@ -367,6 +384,10 @@ fn summarize(step: &Value, output: &str, exit: Option<i32>, timed_out: bool) -> 
             .map(|line| line.trim_end().to_string())
             .collect();
     }
+    let cause = crate::tools::NIF_CAUSE;
+    if output.lines().last() == Some(cause) && !lines.iter().any(|line| line == cause) {
+        lines.push(cause.to_string());
+    }
     if timed_out {
         lines.push(format!("timed out after {}s", step["timeout"].as_u64().unwrap_or(0)));
     }
@@ -453,8 +474,12 @@ fn execute(top: &Path, id: &str, n: usize) -> Result<Outcome, Failure> {
     }
     let _ = out_thread.join();
     let _ = err_thread.join();
-    let text = flush(top, id, n, &path, &log);
-    Ok(Outcome { exit: status.and_then(|s| s.code()), ms: started.elapsed().as_millis() as u64, output: text, timed_out, stopped })
+    let exit = status.and_then(|s| s.code());
+    if !stopped && exit != Some(0) {
+        log.lock().unwrap().explain_nif_failure();
+    }
+    let output = flush(top, id, n, &path, &log);
+    Ok(Outcome { exit, ms: started.elapsed().as_millis() as u64, output, timed_out, stopped })
 }
 
 fn drain(mut pipe: impl Read, log: Arc<Mutex<Log>>) {

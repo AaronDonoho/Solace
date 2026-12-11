@@ -1156,3 +1156,24 @@ fn a_failed_run_keeps_its_last_usage() {
     assert_eq!(t.last().unwrap()["text"], "Context 50 tokens; 3 output tokens so far");
 }
 
+/// The checklist's Gleam and Erlang checks run a program again only once it changes.
+#[test]
+fn the_checklist_runs_a_tool_that_started_once() {
+    let dir = testing::Scratch::new();
+    let runs = dir.join("runs");
+    crate::tools::with_folder(&dir.join("tools"), || {
+        crate::tools::with_system(Some("x86_64-linux-gnu"), || {
+            let gleam = crate::tools::program_folder("gleam").unwrap().join("gleam");
+            let script = format!("#!/bin/sh\necho run >> '{}'\necho gleam 1.19.2\n", runs.display());
+            testing::write_program(&gleam, &script);
+            let count = || fs::read_to_string(&runs).unwrap().lines().count();
+            assert_eq!(agents::command_output("gleam", &["--version"]).unwrap(), "gleam 1.19.2\n");
+            assert_eq!(agents::command_output("gleam", &["--version"]).unwrap(), "gleam 1.19.2\n");
+            assert_eq!(count(), 1);
+            testing::write_program(&gleam, &format!("{script}# changed\n"));
+            agents::command_output("gleam", &["--version"]).unwrap();
+            assert_eq!(count(), 2);
+        })
+    });
+}
+

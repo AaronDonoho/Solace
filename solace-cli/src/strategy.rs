@@ -514,6 +514,10 @@ pub fn strategy_command(top: &Path, rid: &str, a: &[&str], input: &mut dyn FnMut
             if tasks::rejected(top, &sent) {
                 return err("E7001", REJECTED);
             }
+            if let Some(run) = tasks::strategy_run(top, rid).filter(|r| r["state"] == "ended") {
+                let ended = super::task_model::ended_text(&run);
+                return err("E7003", format!("{ended}. Your proposal is kept in the run's notes; stop now."));
+            }
             wait_strategy(top, rid, Some(super::delivery::wait_limit()))
         }
         _ => usage(concat!(
@@ -812,9 +816,15 @@ pub(crate) fn design_guard(top: &Path, rid: &str, a: &[&str]) -> Result<(), Fail
 
 fn run_guard(top: &Path, rid: &str, a: &[&str], kind: &str) -> Result<(), Failure> {
     loop {
-        let Some(run) = tasks::strategy_run(top, rid) else { return err("E7023", format!("unknown {kind} run {rid}")) };
+        let Some(run) = tasks::strategy_run(top, rid) else {
+            return err("E7023", format!("unknown {kind} run {rid}: {}", tasks::strategy::unknown_run_reason(top, rid)));
+        };
         if run["state"] == "ended" {
-            return err("E7003", "run ended");
+            // A late proposal is still sent, so the run's notes keep it.
+            if kind == "strategy" && matches!(a, ["strategy", "task" | "feature" | "milestone" | "vision", ..]) {
+                return Ok(());
+            }
+            return err("E7003", format!("{}. Stop now.", super::task_model::ended_text(&run)));
         }
         if run["state"] == "waiting" && a.first() != Some(&kind) {
             if !tasks::serving(top) {
@@ -850,7 +860,9 @@ fn wait_run(top: &Path, rid: &str, limit: Option<Duration>, kind: &str) -> Out {
                 format!("Still waiting for the human. Call `{kind} wait` to keep waiting; it sends nothing.\n")
             });
         }
-        let Some(run) = tasks::strategy_run(top, rid) else { return err("E7023", format!("unknown {kind} run {rid}")) };
+        let Some(run) = tasks::strategy_run(top, rid) else {
+            return err("E7023", format!("unknown {kind} run {rid}: {}", tasks::strategy::unknown_run_reason(top, rid)));
+        };
         if run["state"] == "ended" {
             return Ok(format!("The {kind} run has ended. Stop now, without further calls.\n"));
         }
@@ -977,4 +989,14 @@ pub(super) fn notes_command(top: &Path, rid: &str, a: &[&str], input: &mut dyn F
         }
         _ => usage("notes draft, with the release notes as Markdown in `text`"),
     }
+}
+
+/// Launches system review run `rid`'s agent on its own thread.
+pub(super) fn start_system_review(top: PathBuf, rid: String) {
+    start_workspace_agent(top, rid, crate::system_reviews::brief);
+}
+
+/// Waits until system review run `rid`'s agent may act, taking no project lock.
+pub(super) fn system_review_guard(top: &Path, rid: &str, a: &[&str]) -> Result<(), Failure> {
+    run_guard(top, rid, a, "review")
 }
