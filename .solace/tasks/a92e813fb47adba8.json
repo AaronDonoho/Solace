@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Goal\nSolace records how many tokens (pieces of text a model reads and writes) each completed task took, so token efficiency can be compared between Solace versions.\n\n## Why\nThe human chose a **completed task, with its size** as the unit of work for token efficiency (task:4380e1b6d8f5104a). Today each run leaves an entry, but nothing says which runs belong to the same task or how much a task changed. A cheaper run that causes more rework would look like an improvement.\n\n## Wanted\nWhen a task is completed, the usage record gets one entry with numbers and Solace's own words only:\n- the tokens of all the task's runs together (investigation, discussion, work and review, including failed and stopped runs): uncached input, cache read, cache write and output, and whether the total is complete, partial or unknown\n- how many runs it took, by kind\n- its size: how many lines it changed, over all its projects\n- the Solace versions, models and efforts its runs used, so that a task done on one can be told from a mixed one\n\nIt follows D-266 points 1, 4, 5, 6, 9 and 10: no ID, title, path or name of a project, task or person.\n\n## Risks to handle\n- A canceled task is not a completed one and gets no entry. A task is counted once.\n- Runs that ended before this change have no known tokens. Such a task is marked partial or unknown, never counted as cheap.\n- The size must be read before completing drops the task's undo records.\n- A task that changed nothing, such as an answered question, has size 0 and can be told apart.\n- Built files and other generated output can swamp the changed lines. Decide what counts, and say so.\n- Work and review often run on different models. If every such task is only \"mixed\", few can be compared: keep enough to compare by the model that did the work.\n- Tokens kept with a task must not reach git, and recording never delays, blocks or fails completing it.\n\n## Where (for the agent)\n- `board::run_usage.ended` writes each run's entry; `board::tokens.run_used` gives its tokens and then removes what was kept beside the log, so nothing is left to add up at completion.\n- `board::task_model.completed` runs when a task reaches a final column, before `After::Clean` leads to `board::reviews.settle_final`.\n- `board::reviews.changes_of` and `board::reviews.diff_ops` give a task's changes and their lines.\n- `board::task_model.SHARED_FIELDS` and `split` decide what of a task is shared through git.\n\n## Not included\n- Showing it: task:4380e1b6d8f5104a does that.\n- Filling in tasks completed before this.\n\n## Done when\n- A test completes a task with an investigation, two work runs and a review of known tokens, one of them failed, and finds one entry with their sum, the run counts and the changed lines.\n- A test with an unknown run finds the entry marked partial, not a smaller total marked complete.\n- A test cancels a task and finds no entry.\n- A test with runs on two versions and two models finds both in the entry.\n- A test uses distinctive names for the project, task and files, and finds none in the record.\n- With a record that can't be written, completing the task works as before.",
+  "closedTime": 1797975481,
+  "column": "complete",
+  "createdTime": 1797973296,
+  "dependsOn": [],
+  "feature": "bf3d7b35b48ffe99",
+  "home": "solace-cli",
+  "id": "a92e813fb47adba8",
+  "links": [],
+  "milestone": null,
+  "rank": 508.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "usage: record what a completed task took"
+}

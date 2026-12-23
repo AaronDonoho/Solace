@@ -1480,3 +1480,44 @@ pub fn system_review_hears_when_it_shows_test() {
     "<a class=\"attention\" href=\"/system-review\">System Review",
   )
 }
+
+/// A page counts as shown when the human goes to it, not when its tab
+/// changes; a record link counts only the page its record opens on.
+pub fn a_page_counts_as_shown_once_test() {
+  let #(model, _) = frontend.init(Nil)
+  let assert False = frontend.newly_shown(model, Board)
+  let strategy = frontend.Strategy("vision")
+  let assert True = frontend.newly_shown(model, strategy)
+  let #(model, _) = frontend.update(model, RouteChanged(strategy, ""))
+  let assert False = frontend.newly_shown(model, frontend.Strategy("tasks"))
+
+  let loading = frontend.Model(..model, route: Board, visits: -1)
+  let assert True = frontend.newly_shown(loading, Board)
+  let #(landed, _) = frontend.update(loading, RouteChanged(Board, ""))
+  let assert False = frontend.newly_shown(landed, Board)
+  let #(landed, _) = frontend.update(loading, RouteChanged(strategy, ""))
+  let assert 0 = landed.visits
+}
+
+/// The guide names System Review's tabs and kinds as its page does.
+pub fn the_guide_describes_system_review_test() {
+  let page =
+    element.to_string(
+      frontend.page(frontend.Knowledgebase, True, frontend.no_focus, []),
+    )
+  assert !string.contains(page, "Past reviews")
+  list.each(
+    [
+      "The <strong>Reviews</strong> tab lists every review",
+      "(Running, Finished, Failed or Stopped)",
+      "its details beside the list, with links to its finding tasks",
+      "On the <strong>Run review</strong> tab",
+      "(Security, Code quality, User experience, Error Logs)",
+      "The tab also shows the latest results",
+      "If a review ends while another page is shown, the System Review tab in the menu bar flashes",
+    ],
+    fn(text) {
+      assert string.contains(page, text)
+    },
+  )
+}

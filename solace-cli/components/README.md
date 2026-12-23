@@ -18,6 +18,8 @@ choice, the note editor and the task's actions. It is `solace_task.gleam`, with 
 - `dir`: the folder of the project the task is stored in; it picks this project's messages out of a
   workspace's merged stream and anchors the Scope tab.
 - `task`: the task's id. `workspace`: show the Scope tab.
+- Attributes changed together, such as `task`, `dir` and `base` for a task in another project, make one
+  request for the task and one for its workflow, whatever order they are set in.
 - The model list comes from `GET /models` and the Scope tab's projects from `GET /projects`.
 - The model pick offers only models that can start, each option showing the model by one name, its label
   (`agent_option`, D-150: "Opus 5.5", with no agent name or model string beside it; an alias's label becomes

@@ -121,7 +121,7 @@ pub(crate) fn stored_records(top: &Path, kind: &str) -> Vec<Value> {
     for p in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")) {
         match fs::read(&p).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string())) {
             Ok(v) => out.push(stored(kind, v, &p)),
-            Err(e) => eprintln!("skipping record file {}: {e}", p.display()),
+            Err(e) => crate::error_log::error("tasks::store.stored_records", &format!("skipping record file {}", p.display()), Some(&e)),
         }
     }
     out
@@ -284,7 +284,7 @@ pub fn events(top: &Path) -> Result<Connection, Failure> {
     if auto != 1 {
         // Reclaim deleted rows as they commit, so appends never run a blocking vacuum.
         if let Err(e) = db.execute_batch("PRAGMA auto_vacuum=FULL; VACUUM;") {
-            eprintln!("solace: could not enable autovacuum on the task log: {e}");
+            crate::error_log::error("tasks::store.events", "solace: could not enable autovacuum on the task log", Some(&e));
         }
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, project TEXT NOT NULL, data TEXT NOT NULL)")?;
@@ -300,12 +300,12 @@ pub(crate) fn log(top: &Path, project: &str, data: &Value) -> bool {
     let db = match events(top) {
         Ok(db) => db,
         Err(e) => {
-            eprintln!("the task log did not take a change: {}", e.0);
+            crate::error_log::error("tasks::store.log", "the task log did not take a change", Some(&e.0));
             return false;
         }
     };
     if let Err(e) = db.execute("INSERT INTO events(project,data) VALUES (?1,?2)", params![project, data.to_string()]) {
-        eprintln!("the task log did not take a change: {e}");
+        crate::error_log::error("tasks::store.log", "the task log did not take a change", Some(&e));
         return false;
     }
     if let Some(fields) = data.as_object() {
@@ -321,7 +321,7 @@ pub(crate) fn log(top: &Path, project: &str, data: &Value) -> bool {
         }
     }
     if let Err(e) = prune_event_log(&db) {
-        eprintln!("the task log did not prune: {}", e.0);
+        crate::error_log::error("tasks::store.log", "the task log did not prune", Some(&e.0));
     }
     true
 }
@@ -333,6 +333,10 @@ fn write_task(top: &Path, t: &Value, feature: Option<&Value>) -> Result<(String,
     if !valid_id(&id) {
         return board::err("E7001", "invalid task id");
     }
+    let path = store_dir(top).join(format!("{id}.json"));
+    // The file may be readable again since `t` was listed without it, so both are checked.
+    crate::board::task_model::refuse_damaged(t)?;
+    crate::board::task_model::read_local_part(&path)?;
     // An active feature's tasks are never in Backlog (D-134).
     let mut t = t.clone();
     // The mark comes from the home on each load (D-160): it never goes in the file.
@@ -345,7 +349,6 @@ fn write_task(top: &Path, t: &Value, feature: Option<&Value>) -> Result<(String,
             plan(top, &mut t);
         }
     }
-    let path = store_dir(top).join(format!("{id}.json"));
     let was: Option<Value> = read_task(top, &path).ok();
     // A feature follows its tasks (D-128): only a new task, a moved one or a
     // changed link can change it. It is worked out with this save in place, so
@@ -366,7 +369,7 @@ fn write_task(top: &Path, t: &Value, feature: Option<&Value>) -> Result<(String,
                     changed.push(f);
                 }
                 Ok(None) => {}
-                Err(e) => eprintln!("updating feature {fid}: {}", e.0),
+                Err(e) => crate::error_log::error("tasks::store.write_task", &format!("updating feature {fid}"), Some(&e.0)),
             }
         }
     }
@@ -445,7 +448,7 @@ fn restore_file(dir: &Path, name: &str, before: Option<Vec<u8>>) -> bool {
         None => fs::remove_file(dir.join(name)).map_err(Failure::from),
     };
     if let Err(e) = &restored {
-        eprintln!("restoring {name}: {}", e.0);
+        crate::error_log::error("tasks::store.restore_file", &format!("restoring {name}"), Some(&e.0));
     }
     restored.is_ok()
 }
@@ -519,7 +522,13 @@ pub(crate) fn batch_keep(p: &Path) -> Result<(), Failure> {
         if active.files.iter().any(|(name, _)| *name == rel) {
             return Ok(None);
         }
-        Ok(Some((rel, active.journal.clone(), fs::read(p).ok())))
+        // A file taken for missing would be deleted by a rollback.
+        let before = match fs::read(p) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Some((rel, active.journal.clone(), before)))
     })?
     else {
         return Ok(());

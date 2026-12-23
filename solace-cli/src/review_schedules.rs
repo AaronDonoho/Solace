@@ -59,13 +59,18 @@ pub(crate) fn api(top: &Path, method: &str, path: &str, body: &Value) -> Result<
     let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let mut schedules = list(top)?;
     let now = crate::now();
+    let described = |id: &str| {
+        let mut body = body.clone();
+        body["kinds"] = json!(crate::system_reviews::requested_kinds(top, &body)?);
+        schedule(id, &body, now, &chrono::Local)
+    };
     match (method, id) {
         ("GET", "") => return Ok(json!(schedules)),
-        ("POST", "") => schedules.push(schedule(&crate::unique_id(), body, now, &chrono::Local)?),
+        ("POST", "") => schedules.push(described(&crate::unique_id())?),
         ("PUT", id) if !id.is_empty() => {
             let at = position(&schedules, id)?;
-            let mut changed = schedule(id, body, now, &chrono::Local)?;
-            for key in ["missed", "missed_read"] {
+            let mut changed = described(id)?;
+            for key in ["missed", "missed_read", "missed_reason", "waiting"] {
                 if let Some(kept) = schedules[at].get(key) {
                     changed[key] = kept.clone();
                 }
@@ -86,17 +91,16 @@ fn position(schedules: &[Value], id: &str) -> Result<usize, Failure> {
     schedules.iter().position(|s| s["id"] == id).ok_or_else(|| Failure(format!("E7023 unknown schedule {id}"), 1))
 }
 
-/// The schedule `body` describes, checked, as `id`, with the first time it comes
-/// due after `now`: its review kinds, `repeat` (daily, weekly, monthly or once),
+/// The schedule `body` describes, checked but for its kinds, as `id`, with the first time it
+/// comes due after `now`: its review kinds, `repeat` (daily, weekly, monthly or once),
 /// `time` (HH:MM), and `weekday` (1 for Monday to 7), `day` (of the month) or
 /// `date` (YYYY-MM-DD) as `repeat` needs.
 fn schedule<Tz: TimeZone>(id: &str, body: &Value, now: u64, tz: &Tz) -> Result<Value, Failure> {
-    let kinds = crate::system_reviews::requested_kinds(body)?;
     let time = body["time"]
         .as_str()
         .and_then(|t| NaiveTime::parse_from_str(t, "%H:%M").ok())
         .ok_or_else(|| refused("a schedule needs `time`, a time of day as HH:MM"))?;
-    let mut s = json!({"id": id, "kinds": kinds, "repeat": body["repeat"], "time": time.format("%H:%M").to_string()});
+    let mut s = json!({"id": id, "kinds": body["kinds"], "repeat": body["repeat"], "time": time.format("%H:%M").to_string()});
     match body["repeat"].as_str() {
         Some("daily") => {}
         Some("weekly") => s["weekday"] = json!(number(body, "weekday", 7)?),
@@ -166,9 +170,7 @@ fn instant<Tz: TimeZone>(local: NaiveDateTime, tz: &Tz) -> Option<u64> {
 /// Starts, with `start`, the review of each schedule due by `now`, and moves each
 /// on to its next due time. Only the latest due time passed counts: one more than
 /// `LATE_LIMIT` past was missed and starts nothing, and `missed` keeps it, unread,
-/// until the human answers it; `last` keeps the due time whose review started.
-/// The schedules are saved before any review starts, so a failed save starts none
-/// and a due time never starts its review twice.
+/// until the human answers it. Any other is `waiting` until its review can start.
 fn start_due<Tz: TimeZone>(
     top: &Path,
     now: u64,
@@ -177,7 +179,6 @@ fn start_due<Tz: TimeZone>(
 ) -> Result<(), Failure> {
     let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let mut schedules = list(top)?;
-    let mut due_kinds = Vec::new();
     let mut changed = false;
     for s in schedules.iter_mut() {
         let Some(due) = s["next"].as_u64().filter(|due| *due <= now) else { continue };
@@ -186,11 +187,10 @@ fn start_due<Tz: TimeZone>(
             latest = later;
         }
         if now - latest <= LATE_LIMIT {
-            due_kinds.push((s["id"].clone(), kinds(s)));
-            s["last"] = json!(latest);
+            s["waiting"] = json!(latest);
         } else {
-            s["missed"] = json!(latest);
-            s["missed_read"] = json!(false);
+            miss(s, latest, None);
+            s["waiting"] = json!(null);
         }
         s["next"] = json!(next_after(s, now, tz));
         changed = true;
@@ -198,13 +198,7 @@ fn start_due<Tz: TimeZone>(
     if changed {
         save(top, &schedules)?;
     }
-    for (id, kinds) in due_kinds {
-        // A review that can't start, such as with no reviewer model set up, is not retried.
-        if let Err(e) = start(&kinds) {
-            eprintln!("scheduled system review {id}: {}", e.0);
-        }
-    }
-    Ok(())
+    start_waiting(top, &mut schedules, start)
 }
 
 /// Starts each schedule's reviews as they come due, for as long as the board is served.
@@ -213,7 +207,7 @@ pub(crate) fn watch(top: PathBuf) {
         loop {
             let mut start = |kinds: &[String]| crate::system_reviews::start(&top, &json!({"kinds": kinds}));
             if let Err(e) = start_due(&top, crate::now(), &chrono::Local, &mut start) {
-                eprintln!("system review schedules: {}", e.0);
+                crate::error_log::error("review_schedules.watch", "system review schedules", Some(&e.0));
             }
             std::thread::sleep(Duration::from_secs(5));
         }
@@ -226,11 +220,17 @@ fn kinds(s: &Value) -> Vec<String> {
 }
 
 /// The missed reviews not yet answered, one per schedule: its id, kinds and
-/// repeat, the latest due time it missed, and whether the human has read it.
+/// repeat, the latest due time it missed, whether the human has read it, and,
+/// for one that couldn't start, the `reason`.
 fn missed(schedules: &[Value]) -> Value {
-    let notices = schedules.iter().filter(|s| s["missed"].is_u64()).map(
-        |s| json!({"schedule": s["id"], "kinds": s["kinds"], "repeat": s["repeat"], "due": s["missed"], "read": s["missed_read"] == true}),
-    );
+    let notices = schedules.iter().filter(|s| s["missed"].is_u64()).map(|s| {
+        let mut notice =
+            json!({"schedule": s["id"], "kinds": s["kinds"], "repeat": s["repeat"], "due": s["missed"], "read": s["missed_read"] == true});
+        if let Some(reason) = s["missed_reason"].as_str() {
+            notice["reason"] = json!(reason);
+        }
+        notice
+    });
     json!(notices.collect::<Vec<_>>())
 }
 
@@ -276,6 +276,7 @@ fn answer(top: &Path, id: &str, start: Option<&mut dyn FnMut(&[String]) -> Resul
     if let Some(fields) = s.as_object_mut() {
         fields.remove("missed");
         fields.remove("missed_read");
+        fields.remove("missed_reason");
     }
     save(top, &schedules)?;
     Ok(missed(&schedules))
@@ -289,4 +290,39 @@ pub(crate) fn missed_reviews(top: &Path) -> Value {
 
 fn damaged() -> Failure {
     Failure("E7030 the review schedules file is unreadable; it was left as it is".into(), 1)
+}
+
+/// Starts, with `start`, each waiting review, the earliest due first, until one
+/// is running: the rest wait for it to end. `last` keeps the due time whose review
+/// started. The schedules are saved before a review starts, so a failed save
+/// starts none and a due time never starts its review twice. A review that can't
+/// start is kept as missed, with why, until the human answers it.
+fn start_waiting(top: &Path, schedules: &mut [Value], start: &mut dyn FnMut(&[String]) -> Result<Value, Failure>) -> Result<(), Failure> {
+    while let Some((due, at)) = schedules.iter().enumerate().filter_map(|(at, s)| Some((s["waiting"].as_u64()?, at))).min() {
+        if crate::system_reviews::is_running(top) {
+            return Ok(());
+        }
+        schedules[at]["waiting"] = json!(null);
+        schedules[at]["last"] = json!(due);
+        save(top, schedules)?;
+        let Err(e) = start(&kinds(&schedules[at])) else { continue };
+        if e.0 == crate::system_reviews::ALREADY_RUNNING {
+            // Another start came first since the check above.
+            schedules[at]["waiting"] = json!(due);
+            return save(top, schedules);
+        }
+        // A review that can't start, such as with no reviewer model set up, is not retried.
+        crate::error_log::error("review_schedules.start_due", &format!("scheduled system review {}", schedules[at]["id"]), Some(&e.0));
+        miss(&mut schedules[at], due, Some(&e.0));
+        save(top, schedules)?;
+    }
+    Ok(())
+}
+
+/// Keeps `due` as schedule `s`'s missed review, unread, with why its review
+/// couldn't start; no `reason` when it was never tried.
+fn miss(s: &mut Value, due: u64, reason: Option<&str>) {
+    s["missed"] = json!(due);
+    s["missed_read"] = json!(false);
+    s["missed_reason"] = json!(reason);
 }

@@ -320,7 +320,7 @@ pub fn run_tests(root: PathBuf, tid: String) {
             })
         })();
         if let Err(e) = result {
-            eprintln!("review tests: {}", e.0);
+            crate::error_log::error("view::review.run_tests", "review tests", Some(&e.0));
         }
     });
 }

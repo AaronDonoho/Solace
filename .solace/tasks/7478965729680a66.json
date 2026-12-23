@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nWhile an agent works, Solace re-reads the run's saved record about 20 times a second. If one read fails, even briefly, a Strategy or Design conversation ends with \"unknown strategy run\", and an ended conversation can't take new messages.\n\nThis is a weakness found by reading the code. It isn't confirmed as the cause of the errors the human saw.\n\n## Wanted\n- A brief failed read doesn't end a run or a conversation. Solace tries again for a short time first.\n- If the record is still missing or unreadable after that, the run stops with the reason, as it does now.\n- When Solace stops watching a run because of an error, the run's agent is stopped too, and isn't left working unattended.\n\n## Where (for the agent)\n- `board::runs.supervise` calls `watch.run(rid)?` in its loop. An error returns at once, without `lockdown::kill_group(child)`.\n- `board::runs.Watch::run`, `board::strategy.wait_run` and `board::strategy.run_guard` turn a single `None` from `tasks::strategy_run` into E7023.\n- `jsonx.read_opt` returns `None` for a missing file, a failed read and invalid JSON alike, so the real error is lost. Keep it, so the message (and later the error log) can give it.\n- Check whether task runs have the same weakness through `Watch::Task`, and fix it there too if so.\n- task:a5dccabe856c26a4 covers the places that still give E7023 without a reason. Don't repeat that work here.\n\nSuggestion only: one shared read that retries for a second or two, used by all of these.\n\n## Done when\n- A test makes the record unreadable for a moment during a run, then readable again. The run continues. It fails on the old code.\n- A test leaves the record missing. The run stops with E7023 and its reason, after the retry time.\n- A test checks that the agent's process is gone after supervision ends with an error.",
+  "closedTime": 1797531086,
+  "column": "complete",
+  "createdTime": 1797528656,
+  "dependsOn": [],
+  "feature": "58abe9225f587932",
+  "home": "solace-cli",
+  "id": "7478965729680a66",
+  "links": [],
+  "milestone": null,
+  "rank": 482.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "runs: survive a failed record read"
+}

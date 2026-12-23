@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nWhen a server ends without recording why, the log says only that it ended unexpectedly. A crash, a kill and the computer simply being turned off all look the same, so nobody can tell whether there is a fault to fix.\n\n## Evidence\n- 2 `server stopped` events from `board::stops.previous_end` with the reason \"it ended unexpectedly\". No error code.\n\n| Logged at the next start | Workspace | Last entry before it from that workspace | Version that logged it |\n|---|---|---|---|\n| 2026-12-21T05:13:03Z | another one | 2026-12-19T11:21:50Z | 0.2.11 |\n| 2026-12-22T07:21:20Z | this one | 2026-12-21T09:37:02Z | 0.2.12, the current version |\n\n- In this workspace, the strategy run `a9baa2b740507ee8` was open. It was kept open after the restart.\n- No crash was logged either time, and the desktop app passed on no reason.\n- task:8c080de500c7ba8c added these reasons and was completed at 2026-12-18T01:37:38Z. These stops were seen after it was completed. It works as asked; the reason is just too vague here.\n- task:9eb0ae32fe3ea909, about servers killed during Strategy runs, was canceled at 2026-12-18T19:04:08Z. These two stops are different: the app reported no kill signal.\n\n## Confirmed in the code\n- `previous_end` uses the general reason whenever the last start has no matching stop and the app handed over nothing.\n- These entries don't say how long the server ran, or when it was last alive.\n- Nothing in solace-cli records which system start a server belonged to.\n\n## Probable cause, not confirmed\nThe computer or WSL was shut down with the app still open. In both cases more than 20 hours passed before the next start. If so, nothing is wrong with the server.\n\n## Wanted\n- **At each server start,** record an identifier of the current system start. On Linux and WSL, `/proc/sys/kernel/random/boot_id` gives one. If it differs at the next start, the reason says that the computer or WSL restarted. If it is the same, the server itself ended.\n- **When the server was last alive,** kept somewhere small that is overwritten, not as a stream of log entries. It answers whether the server ended soon after its last work or much later.\n- On a system with no such identifier, the reason stays as it is now.\n- A reason the app hands over still comes first.\n\n## Done when\n- A test with a different system start gives the restart reason, and one with the same system start still says that the server ended unexpectedly.\n- A test shows that the stop entry says when the server was last alive.\n- A test shows that a reason from the app still wins.",
+  "closedTime": 1797980589,
+  "column": "complete",
+  "createdTime": 1797924739,
+  "dependsOn": [],
+  "feature": "ff5e63eb57d89470",
+  "home": "solace-cli",
+  "id": "6bcb7880aa2fb593",
+  "links": [],
+  "milestone": null,
+  "rank": 503.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "log: tell a computer restart from a server crash"
+}

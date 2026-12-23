@@ -84,7 +84,7 @@ fn load(s: &Store, id: &str) -> Result<(Vec<String>, String, String), Failure> {
         })
         .optional()?;
     let (args, text, base) = row.ok_or_else(|| Failure("E0106 draft not found in this task/session".into(), 1))?;
-    let args = serde_json::from_str(&args).map_err(|e| Failure(e.to_string(), 1))?;
+    let args = serde_json::from_str(&args)?;
     Ok((args, text, base))
 }
 

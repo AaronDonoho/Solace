@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nAfter a server restart, the log says a Strategy conversation was retried automatically even when Solace only left it waiting for the human. Anyone reading the log sees agents being started that never were.\n\n## Evidence\n- 4 events, \"automatic retry: server restarted\", from `board::run_log`. No error code. First 2026-12-18T11:40:59Z, last 2026-12-18T18:33:22Z. Version 0.2.10 only, the current version. Runs `1b88782d07bb604c` (3) and `76fa2c2f3610c074` (1).\n- Only the one at 18:28:21Z is followed at once by `run started`.\n- After those at 18:21:44Z and 18:33:22Z, an agent started only when the human's next message or answer arrived, minutes or seconds later (18:28:13Z and 18:34:07Z). After the one at 11:40:59Z, no start was logged before the window was closed 17 seconds later.\n- task:5e641d1c19e50771 added this event and was completed at 2026-12-18T06:15:43Z. The problem was seen after it was completed.\n\n## Cause (confirmed in the code)\n- `tasks::strategy.recover_runs` returns every Strategy and Design conversation that stays open, and `board::restart.resume_conversations` calls `board::run_log.retried` for each of them.\n- `tasks::strategy.keep_open` retries only a conversation whose agent was working and that hasn't already used its one retry. The others wait for the human, and `board::strategy.start_workspace_agent` starts no agent for them until a message arrives.\n\nThe conversations themselves behave as task:78a346e8940de73a asked. Only the log is wrong.\n\n## Wanted\n- `automatic retry` is logged only when a fresh agent takes up the interrupted message.\n- A conversation left waiting is logged as kept open after a restart, and the entry says whether its one retry was already used.\n\n## Done when\nTests go through the server's startup and check the log for three cases: the agent was working, the conversation was waiting for the human, and the server restarted again after the retry. Only the first logs a retry.",
+  "closedTime": 1797621720,
+  "column": "complete",
+  "createdTime": 1797619075,
+  "dependsOn": [],
+  "feature": "ff5e63eb57d89470",
+  "home": "solace-cli",
+  "id": "aff85a345ed84b55",
+  "links": [],
+  "milestone": null,
+  "rank": 496.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "log: \"automatic retry\" logged without a retry"
+}

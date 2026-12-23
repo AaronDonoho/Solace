@@ -133,6 +133,10 @@ pub fn parse_settings(s: &str) -> Result<toml::Value, Failure> {
     crate::releases::check(&v)?;
     // `test_tools`: the tools the project's tests need (D-263).
     crate::test_tools::check(&v)?;
+    // `[error_log]`: which entries an Error Logs review reads (D-266).
+    crate::log_review::check(&v)?;
+    // `[usage]`: whether the project offers the Usage review (D-270).
+    crate::usage_review::check(&v)?;
     Ok(v)
 }
 
@@ -304,4 +308,25 @@ fn inside_project(p: &str) -> bool {
     let path = Path::new(p);
     path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
         && path.components().any(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Checks table `section`, whose only field is `field`, true or false.
+pub(crate) fn check_switch(settings: &toml::Value, section: &str, field: &str) -> Result<(), Failure> {
+    let Some(table) = settings.get(section) else { return Ok(()) };
+    let Some(table) = table.as_table() else {
+        return Err(invalid_settings(format!("{section}: expected a table with {field}")));
+    };
+    if let Some(k) = table.keys().find(|k| *k != field) {
+        return Err(invalid_settings(format!("{section}.{k}: unknown field; [{section}] takes {field}")));
+    }
+    if table.get(field).is_some_and(|b| b.as_bool().is_none()) {
+        return Err(invalid_settings(format!("{section}.{field}: expected true or false")));
+    }
+    Ok(())
+}
+
+/// Whether `field` of table `section` is true in the settings of `top`; settings that can't be read turn nothing on.
+pub(crate) fn switched_on(top: &Path, section: &str, field: &str) -> bool {
+    let on = |v: toml::Value| v.get(section)?.get(field)?.as_bool();
+    settings(top).ok().and_then(on).unwrap_or(false)
 }

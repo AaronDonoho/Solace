@@ -782,6 +782,7 @@ fn system_reviews_stay_at_the_root_when_the_root_is_a_project() {
     assert!(!board.explicit(), "the root is one project");
     for url in [
         "/system-reviews",
+        "/system-reviews/read",
         "/system-reviews/log",
         "/system-reviews/schedules",
         "/system-reviews/schedules/a",
@@ -827,5 +828,344 @@ fn a_tool_solace_cannot_start_fails_the_checklist() {
     let gleam = setup["items"].as_array().unwrap().iter().find(|item| item["id"] == "gleam").cloned().unwrap();
     assert_eq!(gleam["ok"], false, "{setup}");
     assert_eq!(gleam["why"], "Gleam didn't start: version GLIBC_2.36 not found", "{setup}");
+}
+
+#[test]
+fn a_refused_second_start_is_not_taken_for_the_previous_server() {
+    let p = crate::testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let board = Board::new(p.root.clone(), 0);
+    let reason = "the app replaced it after it exited (signal: 9)";
+    let handoff = json!({"server": "a", "reason": reason});
+    let (refused, why, events) = crate::error_log::with_log(&p.root.join("log"), || {
+        crate::cli::with_root(&p.root, || {
+            crate::error_log::log_start("a");
+            let held = board.lock_project(".", &p.root).unwrap();
+            let refused = record_start(&board, Some("x".into()), &Value::Null).is_err();
+            drop(held);
+            crate::error_log::log_start("b");
+            let why = crate::board::stops::previous_end(&p.root, "b", &handoff);
+            (refused, why, crate::error_log::logged(crate::error_log::Severity::Event))
+        })
+    });
+    assert!(refused, "a second server is refused");
+    assert_eq!(why.as_deref(), Some(reason));
+    let stops: Vec<&Value> = events.iter().filter(|e| e["message"] == "server stopped").collect();
+    assert_eq!(stops.len(), 1, "{events:?}");
+    assert_eq!(stops[0]["server"], "a");
+    assert!(!events.iter().any(|e| e["server"] == "x"), "{events:?}");
+}
+
+/// Sends one request to a board of `root` through its routes, from its own
+/// address or another site's, and gives back the reply's head.
+fn ask(root: &std::path::Path, method: &str, path: &str, body: &str, own: bool) -> String {
+    use std::io::{Read, Write};
+    let server = tiny_http::Server::http(("127.0.0.1", 0)).unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let board = std::sync::Arc::new(Board::new(root.to_path_buf(), port));
+    let host = if own { format!("127.0.0.1:{port}") } else { "elsewhere.example".to_string() };
+    let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    write!(socket, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    answer(server.recv().unwrap(), &board);
+    let mut head = Vec::new();
+    let mut byte = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        socket.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+/// D-58: Assign refused while an Unexpected Changes task is open (E7012) is a
+/// refusal that works as intended: logged as refused, with its task, never as an error.
+#[test]
+fn an_assign_refused_for_unexpected_changes_is_logged_as_refused() {
+    let root = crate::testing::Scratch::new()
+        .with(&[("gleam.toml", "name = \"app\"\nversion = \"1.0.0\"\n"), ("src/app.gleam", "pub fn f() -> Int {\n  1\n}\n")]);
+    crate::import(&root).unwrap();
+    let s = crate::board::open(&root).unwrap();
+    let mut odd = api(&s.root, "POST", "/tasks", json!({"title": "Odd"})).unwrap();
+    odd["unexpected"] = json!(true);
+    odd["column"] = json!("needs_review");
+    crate::tasks::put(&s, &odd).unwrap();
+    let other = api(&s.root, "POST", "/tasks", json!({"title": "Other"})).unwrap();
+    let oid = other["id"].as_str().unwrap().to_string();
+    api(&s.root, "POST", &format!("/tasks/{oid}/actions"), json!({"action": "plan"})).unwrap();
+    let (refused, errors) = crate::error_log::with_log(&root.join("error-log"), || {
+        let head = ask(&root, "POST", &format!("/tasks/{oid}/actions"), r#"{"action":"assign","model":"x"}"#, true);
+        assert!(head.starts_with("HTTP/1.1 409"), "{head}");
+        (crate::error_log::logged(crate::error_log::Severity::Refused), crate::error_log::logged(crate::error_log::Severity::Error))
+    });
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let e = &refused[0];
+    assert_eq!((&e["code"], &e["task"]), (&json!("E7012"), &json!(oid)));
+    assert_eq!(e["action"], json!(format!("POST /tasks/{oid}/actions")));
+}
+
+/// An error reply is logged once while it repeats, and a reply that succeeds isn't logged.
+#[test]
+fn a_failed_request_is_logged_once_however_often_it_repeats() {
+    let p = crate::testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let errors = crate::error_log::with_log(&p.root.join("error-log"), || {
+        for _ in 0..3 {
+            assert!(ask(&p.root, "GET", "/strategy/runs/0123456789abcdef", "", true).starts_with("HTTP/1.1 404"));
+        }
+        assert!(ask(&p.root, "GET", "/vision", "", true).starts_with("HTTP/1.1 200"));
+        (crate::error_log::logged(crate::error_log::Severity::Refused), crate::error_log::logged(crate::error_log::Severity::Error))
+    });
+    assert_eq!(errors.1, Vec::<Value>::new());
+    assert_eq!(errors.0.len(), 1, "{:?}", errors.0);
+    assert_eq!((&errors.0[0]["code"], &errors.0[0]["run"]), (&json!("E7023"), &json!("0123456789abcdef")));
+}
+
+/// A page's script error is logged, cut short; one sent from another site is refused.
+#[test]
+fn a_pages_error_is_logged_cut_short_and_only_from_this_server() {
+    let p = crate::testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let report = json!({"kind": "script", "message": "x".repeat(5000), "where": "/app.js:1:2"}).to_string();
+    let errors = crate::error_log::with_log(&p.root.join("error-log"), || {
+        assert!(ask(&p.root, "POST", "/page-errors", &report, false).starts_with("HTTP/1.1 403"));
+        assert!(ask(&p.root, "POST", "/page-errors", &report, true).starts_with("HTTP/1.1 200"));
+        crate::error_log::logged(crate::error_log::Severity::Error)
+    });
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let e = &errors[0];
+    assert_eq!((&e["function"], &e["action"], &e["cause"]), (&json!("page"), &json!("script"), &json!("/app.js:1:2")));
+    assert!(e["message"].as_str().unwrap().len() <= 500, "{e}");
+}
+
+/// A request to a run whose record can't be read is logged as an error with
+/// the read failure; one to a run with no record is refused, saying that.
+#[test]
+fn a_request_to_an_unknown_run_is_logged_with_why() {
+    let p = crate::testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let rid = "0123456789abcdef";
+    let path = format!("/strategy/runs/{rid}/notes");
+    let runs = p.root.join(".solace/strategy/runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    let logged = |log: &str, status: &str| {
+        crate::error_log::with_log(&p.root.join(log), || {
+            let head = ask(&p.root, "POST", &path, r#"{"text":"a private note"}"#, true);
+            assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{head}");
+            (crate::error_log::logged(crate::error_log::Severity::Error), crate::error_log::logged(crate::error_log::Severity::Refused))
+        })
+    };
+    let (errors, refused) = logged("missing-log", "404");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0]["cause"].as_str().unwrap().contains("it has no record"), "{refused:?}");
+    crate::testing::cut_short(&runs.join(format!("{rid}.json")));
+    let (errors, refused) = logged("damaged-log", "500");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let e = &errors[0];
+    assert_eq!((&e["code"], &e["run"]), (&json!("E7023"), &json!(rid)));
+    assert!(e["cause"].as_str().unwrap().contains("can't be read: EOF"), "{e}");
+    assert!(!e.to_string().contains("private"), "{e}");
+}
+
+#[test]
+fn plan_usage_is_answered_at_the_root() {
+    let project = crate::testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let workspace = crate::testing::Scratch::new();
+    for (root, explicit) in [(project.root.clone(), false), (workspace.to_path_buf(), true)] {
+        let board = std::sync::Arc::new(Board::new(root.clone(), 0));
+        assert_eq!(board.explicit(), explicit);
+        assert_eq!(board.route("/plan-usage").unwrap(), None);
+        crate::board::setup::with_config(&workspace.join("config.toml"), || {
+            assert!(board.projects_api("GET", "/plan-usage", &json!({})).unwrap().is_array());
+        });
+    }
+}
+
+/// A request for a run whose record is missing for a moment finds it; a request
+/// for a malformed id is refused without a wait.
+#[test]
+fn a_run_missing_for_a_moment_is_found() {
+    let p = crate::testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let rid = "0123456789abcdef";
+    let runs = p.root.join(".solace/strategy/runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    let record = runs.join(format!("{rid}.json"));
+    let run = json!({"id": rid, "kind": "strategy", "state": "waiting", "started": 1, "notes": [], "questions": []});
+    let path = format!("/strategy/runs/{rid}");
+    for (method, path, body) in [("GET", path.clone(), ""), ("POST", format!("{path}/notes"), r#"{"text":"hello"}"#)] {
+        let _ = std::fs::remove_file(&record);
+        let (to, late) = (record.clone(), run.clone());
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            crate::jsonx::write(&to, &late).unwrap();
+        });
+        let head = ask(&p.root, method, &path, body, true);
+        writer.join().unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{method}: {head}");
+    }
+    assert_eq!(crate::jsonx::read(&record).unwrap()["notes"][0]["text"], "hello");
+    let start = std::time::Instant::now();
+    let head = ask(&p.root, "GET", "/strategy/runs/no.such", "", true);
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    assert!(start.elapsed() < std::time::Duration::from_millis(200));
+}
+
+#[test]
+fn a_failed_system_review_is_listed_with_why() {
+    let root = crate::testing::Scratch::new();
+    let board = std::sync::Arc::new(Board::new(root.to_path_buf(), 0));
+    crate::testing::open_review(&root, "r1");
+    let running = board.projects_api("GET", "/system-reviews", &json!(null)).unwrap();
+    assert_eq!((&running[0]["id"], &running[0]["state"], &running[0]["outcome"]), (&json!("r1"), &json!("running"), &json!(null)));
+    crate::testing::fail_review(&root, "r1", "The agent is signed out.");
+    let failed = board.projects_api("GET", "/system-reviews", &json!(null)).unwrap();
+    assert_eq!(failed.as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&failed[0]["state"], &failed[0]["outcome"], &failed[0]["reason"]),
+        (&json!("ended"), &json!("failed"), &json!("The agent is signed out."))
+    );
+    assert!(failed[0]["ended"].is_u64(), "{failed}");
+}
+
+/// D-269: opening or changing a task whose local file is damaged is refused.
+#[test]
+fn a_damaged_task_is_refused_by_its_address() {
+    let p = crate::testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let t = crate::board::server::api(&p.root, "POST", "/tasks", json!({"title": "Fix checkout"})).unwrap();
+    let id = t["id"].as_str().unwrap();
+    let local = crate::testing::damage_local_file(&p.root, id);
+    for (method, body) in [("GET", ""), ("PATCH", r#"{"title":"Edited"}"#)] {
+        let head = ask(&p.root, method, &format!("/tasks/{id}"), body, true);
+        assert!(head.starts_with("HTTP/1.1 409"), "{method}: {head}");
+    }
+    assert!(ask(&p.root, "GET", "/tasks", "", true).starts_with("HTTP/1.1 200"));
+    assert_eq!(std::fs::read_to_string(local).unwrap(), "{");
+}
+
+/// Each request the pages can make for the human leaves one entry of its own
+/// name, done or refused; a read, and what a page sends by itself, leave none.
+#[test]
+fn every_action_is_recorded_once_through_its_route() {
+    let p = crate::testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let id = "0123456789abcdef";
+    let task = |rest: &str| format!("/tasks/{id}{rest}");
+    let act = |name: &str| json!({"action": name}).to_string();
+    let empty = || "{}".to_string();
+    let requests: Vec<(&str, String, String, &str)> = vec![
+        ("POST", "/tasks".into(), json!({"title": "One"}).to_string(), "create task"),
+        ("PATCH", task(""), empty(), "edit task"),
+        ("POST", task("/scope"), empty(), "change task projects"),
+        ("POST", task("/archive"), empty(), "archive task"),
+        ("POST", task("/actions"), act("assign"), "task: assign"),
+        ("POST", task("/actions"), act("stop"), "task: stop"),
+        ("POST", task("/actions"), act("pause"), "task: pause"),
+        ("POST", task("/actions"), act("discuss"), "task: discuss"),
+        ("POST", task("/actions"), act("my-own-step"), "task: other"),
+        ("POST", "/builds".into(), json!({"version": 1}).to_string(), "start build"),
+        ("POST", "/tests".into(), empty(), "run contract tests"),
+        ("POST", "/builds/none/cancel".into(), empty(), "cancel build"),
+        ("POST", "/builds/none/steps/1/task".into(), empty(), "file failed build step"),
+        ("PUT", "/build/settings".into(), json!({"folder": 1}).to_string(), "change build settings"),
+        ("POST", "/releases/1.0.0/notes".into(), empty(), "ask for release notes"),
+        ("POST", "/releases/1.0.0/notes/approve".into(), empty(), "approve release notes"),
+        ("POST", "/releases/1.0.0/notes/reject".into(), empty(), "reject release notes"),
+        ("POST", format!("/designs/{id}/edit"), empty(), "save design"),
+        ("POST", format!("/designs/{id}/restore"), empty(), "restore design"),
+        ("POST", format!("/designs/{id}/rename"), empty(), "rename design"),
+        ("POST", format!("/designs/{id}/undo"), empty(), "undo design deletion"),
+        ("DELETE", format!("/designs/{id}"), empty(), "delete design"),
+        ("POST", "/system-reviews".into(), empty(), "start system review"),
+        ("POST", "/system-reviews/schedules".into(), empty(), "add review schedule"),
+        ("PUT", "/system-reviews/schedules/none".into(), empty(), "change review schedule"),
+        ("DELETE", "/system-reviews/schedules/none".into(), empty(), "remove review schedule"),
+        ("POST", "/system-reviews/missed/none/run".into(), empty(), "answer missed review"),
+        ("POST", "/system-reviews/missed/none/skip".into(), empty(), "answer missed review"),
+        ("POST", "/strategy/runs".into(), empty(), "start strategy conversation"),
+        ("POST", "/strategy/runs/none/end".into(), empty(), "end strategy conversation"),
+        ("POST", "/design/runs".into(), empty(), "start design conversation"),
+        ("POST", "/design/runs/none/end".into(), empty(), "end design conversation"),
+        ("PUT", "/vision".into(), empty(), "change vision"),
+        ("POST", "/features".into(), json!({"title": "One"}).to_string(), "add feature"),
+        ("PATCH", "/features/none".into(), empty(), "change feature"),
+        ("POST", "/milestones".into(), json!({"title": "One"}).to_string(), "add milestone"),
+        ("PATCH", "/milestones/none".into(), empty(), "change milestone"),
+        ("POST", "/personas".into(), empty(), "change personas"),
+        ("POST", "/agent-settings".into(), empty(), "change agent settings"),
+        ("POST", "/role-models".into(), empty(), "change role models"),
+        ("POST", "/models/try-again".into(), empty(), "try model again"),
+        ("POST", "/models".into(), empty(), "change models"),
+        ("POST", "/languages".into(), empty(), "change languages"),
+        ("POST", "/skills".into(), empty(), "change skills"),
+        ("DELETE", "/skills/none".into(), empty(), "change skills"),
+        ("POST", "/setup/install".into(), json!({"tool": "none"}).to_string(), "install tool"),
+        ("POST", "/projects".into(), empty(), "add project"),
+        ("POST", "/projects/new".into(), empty(), "create project"),
+        ("DELETE", "/projects/none".into(), empty(), "remove project"),
+        ("POST", "/migration/none".into(), empty(), "migrate"),
+    ];
+    crate::board::setup::with_config(&p.root.join("system.toml"), || {
+        crate::error_log::with_log(&p.root.join("error-log"), || {
+            for (method, path, body, name) in &requests {
+                let before = usage::recorded().len();
+                let head = ask(&p.root, method, path, body, true);
+                let entries: Vec<Value> = usage::recorded().split_off(before).into_iter().filter(|e| e["event"] != "stuck").collect();
+                let done = if head.starts_with("HTTP/1.1 200") { "action" } else { "refused" };
+                assert_eq!(entries.len(), 1, "{method} {path}: {entries:?}");
+                assert_eq!((&entries[0]["event"], &entries[0]["action"]), (&json!(done), &json!(name)), "{method} {path}");
+            }
+            let before = usage::recorded().len();
+            for path in ["/tasks", "/projects", "/features", "/designs"] {
+                ask(&p.root, "GET", path, "", true);
+            }
+            assert!(ask(&p.root, "POST", "/system-reviews/missed/read", "{}", true).starts_with("HTTP/1.1 200"));
+            assert_eq!(usage::recorded().len(), before);
+        })
+    });
+}
+
+#[test]
+fn a_page_counts_only_when_the_shell_says_it_was_shown() {
+    let p = crate::testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let entries = crate::error_log::with_log(&p.root.join("error-log"), || {
+        assert!(ask(&p.root, "GET", "/strategy", "", true).starts_with("HTTP/1.1 200"));
+        assert!(ask(&p.root, "POST", "/pages/shown", r#"{"page":"solace-strategy"}"#, true).starts_with("HTTP/1.1 200"));
+        assert!(ask(&p.root, "POST", "/pages/shown", r#"{"page":"my-secret"}"#, true).starts_with("HTTP/1.1 400"));
+        assert!(ask(&p.root, "POST", "/pages/shown", r#"{"page":"solace-board"}"#, false).starts_with("HTTP/1.1 403"));
+        usage::recorded()
+    });
+    assert_eq!(entries.iter().map(|e| &e["page"]).collect::<Vec<_>>(), [&json!("strategy")]);
+}
+
+#[test]
+fn the_usage_summary_is_answered_at_the_root() {
+    let project = crate::testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let workspace = crate::testing::Scratch::new();
+    for root in [project.root.clone(), workspace.to_path_buf()] {
+        let board = std::sync::Arc::new(Board::new(root.clone(), 0));
+        assert_eq!(board.route("/usage-summary?period=all").unwrap(), None);
+        let read = |url: &str| board.projects_api("GET", url, &json!({}));
+        crate::error_log::with_log(&root.join("error-log"), || {
+            let empty = read("/usage-summary").unwrap();
+            assert_eq!(empty["notice"], "Nothing recorded yet. Use Solace for a while, then come back.");
+            assert!(ask(&root, "POST", "/pages/shown", r#"{"page":"solace-strategy"}"#, true).starts_with("HTTP/1.1 200"));
+            assert!(ask(&root, "GET", "/usage-summary?period=30", "", true).starts_with("HTTP/1.1 200"));
+            let shown = read("/usage-summary?period=90").unwrap();
+            assert!(shown["text"].as_str().unwrap().contains("\nUsed: Strategy 1\n"), "{shown}");
+            assert!(read("/usage-summary?period=7").unwrap_err().0.starts_with("E7001"));
+            assert!(read("/usage-summary?since=newest").unwrap_err().0.starts_with("E7001"));
+        });
+    }
+}
+
+#[test]
+fn a_refused_second_start_leaves_the_alive_record() {
+    let p = crate::testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let board = Board::new(p.root.clone(), 0);
+    crate::error_log::with_log(&p.root.join("log"), || {
+        crate::board::stops::record_alive(&p.root, "a");
+        let recorded = crate::board::stops::last_alive(&p.root, "a");
+        let _held = board.lock_project(".", &p.root).unwrap();
+        assert!(record_start(&board, Some("x".into()), &Value::Null).is_err());
+        assert!(recorded.is_some());
+        assert_eq!(crate::board::stops::last_alive(&p.root, "a"), recorded);
+    });
 }
 

@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nWhenever an agent's command fails, Solace adds a **refused** entry to the error log. That includes everyday failures: a mistyped name, code that doesn't type-check, or a failing test in the project being built.\n\n- task:5e641d1c19e50771 left out agents' own failed tool calls, because each run's log already keeps them.\n- D-266 point 3 says the log isn't for errors from the software being built.\n- These entries share one size limit with the refusals that matter, such as a refused Assign or a decision change that couldn't be applied, and can push them out.\n\n## Wanted\n- An agent's command that fails in an everyday way adds nothing to the error log. The agent still gets the same reply, and the run's own log still keeps it.\n- A fault in Solace itself during an agent's command is still logged: a crash, or an unexpected failure such as a file or database Solace couldn't read.\n- Refusals logged elsewhere stay as they are: replies to pages, and proposals that couldn't be applied.\n\n## Risks to handle\n- The two kinds of failure must be told apart reliably. `failure.Failure` holds only a message and an exit code, so check which everyday failures carry an error code and which don't. When it's unclear, name the uncertain cases instead of dropping them silently.\n- An unexpected failure's text can quote project code (D-266 point 4).\n\n## Where (for the agent)\n- `cli::batching.batch` calls `error_log::refused` for every `Err`, including a failed `test`. It is the only caller of `error_log.refused`.\n- The investigation of task:eb6e57502e71b7eb chose to log these by command and code.\n- `error_log::tests.a_refused_command_logs_its_command_and_code_but_not_its_message` pins today's behavior, so its expected result changes.\n- Crashes are logged separately, by the hook `error_log.record_crashes` sets.\n\n## Not included\n- Removing entries already in the log. They drop out as it fills.\n- Any change to what agents see.\n\n## Done when\n- Tests show that an unknown name, a type error and a failing project test each leave no entry. They fail on the old code.\n- Tests show that a crash and an unexpected read failure during an agent's command each leave one **error** entry, without project code in it.\n- The existing tests for refused page requests and for proposals that couldn't be applied still pass.",
+  "closedTime": 1797593065,
+  "column": "complete",
+  "createdTime": 1797577770,
+  "dependsOn": [],
+  "feature": "58abe9225f587932",
+  "home": "solace-cli",
+  "id": "ed490fb333fcb8ab",
+  "links": [],
+  "milestone": null,
+  "rank": 489.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "log: leave out agents' everyday failed commands"
+}

@@ -115,13 +115,8 @@ pub(crate) fn append(top: &Path, e: &Entry, who: &str, origin: &str, base: Optio
     let start = r.lines.0 - 1;
     let count = r.text.lines().count();
     let old: Vec<&str> = text.lines().skip(start).take(count).collect();
-    // Attribution and earlier change lines stay; the body is replaced. A
-    // record written before the attribution moved to line 2 keeps its last line.
-    let body = &old[1..];
-    let kept: Vec<&str> = match body.first().copied().filter(|l| attribution(l)) {
-        Some(first) => std::iter::once(first).chain(body.iter().skip(1).copied().take_while(|l| l.starts_with("Changed by ("))).collect(),
-        None => body.last().copied().filter(|l| attribution(l)).into_iter().collect(),
-    };
+    // Attribution and earlier change lines stay; the wording is replaced.
+    let (kept, _) = split_body(&old[1..]);
     let mut record = format!("## D-{n} {}\n", e.title);
     for l in kept {
         record += l;
@@ -230,8 +225,7 @@ pub(crate) fn section(top: &Path, kind: &str) -> String {
 /// Today's date, as a decision's attribution line writes it: the computer's
 /// local day, or UTC when no offset can be found.
 pub(crate) fn today() -> String {
-    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
-    date_at(seconds, crate::board::local_offset(seconds).unwrap_or(0))
+    days_ago(0)
 }
 
 /// Record `D-n`'s text as it stands, for an edit: a number that names no
@@ -268,4 +262,46 @@ fn attribution(line: &str) -> bool {
 /// The date `seconds` since the epoch falls on, as a decision's attribution writes it.
 pub(crate) fn date_of(seconds: u64) -> String {
     date_at(seconds as i64, crate::board::local_offset(seconds as i64).unwrap_or(0))
+}
+
+/// The lines below a record's title: its attribution and change lines, then
+/// its wording. A record written before the attribution moved to line 2 has it last.
+fn split_body<'a, 'b>(body: &'b [&'a str]) -> (&'b [&'a str], &'b [&'a str]) {
+    match body {
+        [first, rest @ ..] if attribution(first) => {
+            let changes = rest.iter().take_while(|l| l.starts_with("Changed by (")).count();
+            body.split_at(1 + changes)
+        }
+        [wording @ .., last] if attribution(last) => (&body[wording.len()..], wording),
+        _ => (&[], body),
+    }
+}
+
+/// The title and body of `record`, a record's whole text, as an entry would
+/// propose them: without its number, attribution and change lines.
+pub(crate) fn wording(record: &str) -> (String, String) {
+    let title = records(record).into_iter().next().map(|r| r.title).unwrap_or_default();
+    let lines: Vec<&str> = record.lines().collect();
+    let (_, body) = split_body(lines.get(1..).unwrap_or_default());
+    (title, body.join("\n").trim().to_string())
+}
+
+/// Logs an approved proposal that was not applied, from the `answer` the
+/// human was told (D-266): a refusal, which has a code or names a changed
+/// file, as refused, any other failure as an error. The answer's words can
+/// quote the proposal, so they aren't logged.
+pub(crate) fn log_not_applied(function: &'static str, run: crate::error_log::RunFacts, kind: &str, answer: &str) {
+    use crate::error_log::Severity;
+    let Some(why) = answer.strip_prefix("Not applied: ") else { return };
+    let code = crate::error_log::code(why);
+    let refused = code.is_some() || why.ends_with(crate::board::settings::FILE_CHANGED);
+    let entry =
+        crate::error_log::Entry { function, message: format!("{kind} proposal not applied"), code, run: Some(run), ..Default::default() };
+    crate::error_log::log(if refused { Severity::Refused } else { Severity::Error }, entry);
+}
+
+/// The computer's local date `days` before today's.
+pub(crate) fn days_ago(days: i64) -> String {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+    date_at(seconds - days * 86_400, crate::board::local_offset(seconds).unwrap_or(0))
 }

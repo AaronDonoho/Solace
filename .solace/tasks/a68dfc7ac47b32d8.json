@@ -1,0 +1,21 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\n- A past review's details open in a modal (a window over the page), so the human can't click from review to review and read each one's findings on the page.\n- When a review completes, the **Run review** tab shows none of its results.\n- Nothing tells a human who is on another page that a review is ready.\n\n## Wanted\n1. **Past reviews:** clicking a review shows its details directly on the page, **beside the list**. The list stays in view, and clicking another review shows that one's details instead. The details are the ones the modal shows today: started, ended, kinds, version, and findings with a link to each task. The modal is gone.\n2. **Run review tab:** when a review completes, its results appear there, with the same details and task links, without a reload.\n3. **Menu tab:** when a review completes while another page is shown, the **System Review** tab lights up the way the Board's does, until the page is shown.\n\n### Assumptions\n- The Run review tab shows the most recently completed review, whether it was started by hand or by a schedule, and keeps showing it after a reload.\n- A review with no findings says so, as the modal does now.\n- In a window too narrow for both, the details go below the list.\n\n## Ask the human\nAny other layout or wording not described here.\n\n## Risks to handle\n- The tab lights up once per completed review. A reconnect or a reload must not light it again for a review already seen.\n- A missed review's notice uses the same `attention` event and must keep working.\n- The rows must stay usable from the keyboard, as the Started button is today.\n\n## Where (for the agent)\n- `sysreview.review_dialog` is the modal. `sysreview.findings_view` already links the tasks. `Model.open` holds the review shown.\n- `sysreview.heard` emits `attention` for missed reviews only, and `frontend.update` flags the menu tab from it.\n- `board::server.Events::strategy_state` sends no system review runs. task:2cc3d7dd828e79d8 adds the refresh when a run ends, so build on that signal.\n- `solace_task.modal` stays: the schedule form uses it.\n\n## Not included\n- Sorting or filtering by review type. The human put this off.\n- A pop-up message or sound when a review completes.\n\n## Done when\n- Gleam tests show that choosing a review shows its details on the page with no modal, and that choosing another replaces them.\n- A Gleam test shows a completed review's results on the Run review tab.\n- Tests show that a review completing while the page is hidden asks for attention once, that one completing while the page is shown doesn't, and that a reconnect doesn't ask again.\n- By hand: open Past reviews and click through several reviews. The list and the details stay in view side by side.\n- By hand: run a review, go to the Board and wait. The System Review tab lights up, and opening it shows the results.",
+  "closedTime": 1797971760,
+  "column": "complete",
+  "createdTime": 1797925645,
+  "dependsOn": [
+    "2cc3d7dd828e79d8"
+  ],
+  "feature": "21d501a74aec4f44",
+  "home": "solace-cli",
+  "id": "a68dfc7ac47b32d8",
+  "links": [],
+  "milestone": null,
+  "rank": 504.0,
+  "scope": [
+    "solace-cli",
+    "solace-cli/sysreview"
+  ],
+  "title": "sysreview: results on the page, lit tab"
+}

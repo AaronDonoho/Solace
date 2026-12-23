@@ -1,4 +1,5 @@
 import base64
+import fcntl
 import http.client
 import json
 import os
@@ -7,11 +8,15 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import tomllib
 import unittest
 
 from acceptance_wait import wait_for
 
 BIN = os.environ['SOLACE_TEST_BIN']
+RETRIED = 'automatic retry: server restarted'
+KEPT_UNUSED = 'conversation kept open: server restarted, its one retry not used'
+KEPT_USED = 'conversation kept open: server restarted, its one retry already used'
 FAKE = str(Path(__file__).with_name('fake_agent.py'))
 # A slow command holds the project lock this long; a request that takes no
 # lock answers well within it, even on a busy machine.
@@ -30,7 +35,8 @@ class Board(unittest.TestCase):
         (self.root/'solace.toml').write_text('unwatched=["priv/gen/"]\n')
         (self.root/'priv').mkdir()
         (self.root/'priv/a').write_text('original')
-        config=self.root/'system.toml'
+        # The config sits outside the project, so the error log beside it stays out of the project's files.
+        self.config=config=Path(self.tmp.name)/'system.toml'
         config.write_text('task_timeout=60\n[[models]]\nid="fake"\nlabel="Fake agent"\nagent="codex"\nrun=["python3",'+json.dumps(FAKE)+']\n[[models]]\nid="missing"\nlabel="Missing agent"\nagent="codex"\nrun=["solace-no-such-program"]\n')
         self.env={**os.environ,'SOLACE_CONFIG':str(config)}
         # Exercise native CLI launch/resume flags without contacting a provider.
@@ -56,8 +62,8 @@ class Board(unittest.TestCase):
         self.cli('migrate', '--adopt', '--yes')
         self.serve()
         self.clients=[]
-    def serve(self):
-        self.server=subprocess.Popen([BIN,'serve','--port','0'],cwd=self.root,env=self.env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+    def serve(self,*options):
+        self.server=subprocess.Popen([BIN,'serve','--port','0',*options],cwd=self.root,env=self.env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         line=self.server.stdout.readline()
         self.assertIn('listening',line)
         self.port=int(line.strip().rsplit(':',1)[1])
@@ -74,7 +80,7 @@ class Board(unittest.TestCase):
         try:
             alive=self.server.poll() is None
             runs=[r for t in (self.api('GET','/tasks') if alive else []) for r in self.api('GET','/tasks/'+t['id'])['runs']]
-            for r in runs+(self.api('GET','/strategy/runs') if alive else []):
+            for r in runs+(self.api('GET','/strategy/runs')+self.api('GET','/design/runs') if alive else []):
                 p=self.root/'.solace'/(r['id']+'.pid')
                 if p.exists():
                     try: os.killpg(int(p.read_text()),9)
@@ -129,7 +135,7 @@ class Board(unittest.TestCase):
     def assign(self,steps):
         t=self.create(steps);self.action(t,'plan');return self.action(t,'assign',model='fake')
     def run_limit(self,seconds):
-        config=self.root/'system.toml'
+        config=self.config
         config.write_text(config.read_text().replace('task_timeout=60\n',f'task_timeout={seconds}\n'))
     def run_slow(self,first='',then=()):
         # The agent's `run slow` holds the project lock for LOCK_HELD seconds; this returns once it has started.
@@ -243,9 +249,158 @@ class Board(unittest.TestCase):
             self.action(t, 'complete')
             self.wait(t, lambda x: x.get('conversation') is None and not home.exists())
 
+    def recorded(self,event=None):
+        # What the record of use holds, oldest first; one line for each use, and an empty line is none.
+        lines=[json.loads(l) for f in sorted((self.config.parent/'log/usage').glob('*.jsonl')) for l in f.read_text().splitlines() if l]
+        return [l for l in lines if event in (None,l['event'])]
+    def recorded_runs(self,count):
+        # A run is recorded just after it ends; a second line for one run would show as one too many.
+        end=time.monotonic()+30
+        while len(self.recorded('run'))<count and time.monotonic()<end:time.sleep(.05)
+        runs=self.recorded('run');self.assertEqual(len(runs),count,runs)
+        return runs
+    def test_runs_are_recorded_with_their_tokens(self):
+        # A Codex report counts the whole conversation so far; a Claude Code one only its own turn.
+        def codex(input,cached,output):
+            return {'event':{'type':'turn.completed','usage':{'input_tokens':input,'cached_input_tokens':cached,'output_tokens':output}}}
+        t=self.create([codex(100,40,7),{'command':'task done planned'}]);self.action(t,'plan')
+        self.action(t,'investigate',model='native')
+        self.wait(t,lambda x:x.get('conversation',{}).get('session') and x['runs'][-1]['state']=='ended')
+        self.recorded_runs(1)
+        self.api('PATCH','/tasks/'+t['id'],{'body':json.dumps([codex(250,90,20),{'command':'task done worked'}])})
+        self.action(t,'assign',model='native')
+        self.wait(t,lambda x:x['column']=='needs_review')
+        claude={'type':'result','subtype':'success','usage':{'input_tokens':10,'cache_read_input_tokens':30,'cache_creation_input_tokens':20,'output_tokens':5}}
+        self.recorded_runs(2)
+        c=self.create([{'command':'task done planned'},{'event':claude}]);self.action(c,'plan')
+        self.action(c,'investigate',model='native-claude',effort='high')
+        self.recorded_runs(3)
+        silent=self.create([{'command':'task done planned'}]);self.action(silent,'plan')
+        self.action(silent,'investigate',model='native-claude')
+        first,second,third,unknown=self.recorded_runs(4)
+        tokens=lambda r:[r['tokens'][k] for k in ['input','cacheRead','cacheWrite','output']]
+        self.assertEqual([(r['kind'],r['agent'],r['resumed'],r['repeated']) for r in [first,second,third]],
+                         [('investigate','codex',False,False),('work','codex',True,False),('investigate','claude',False,False)])
+        self.assertEqual([tokens(r) for r in [first,second,third]],[[60,40,None,7],[100,50,None,13],[10,30,20,5]])
+        self.assertEqual({r['model'] for r in [first,second,third]},{'claude-opus-5-5'})
+        self.assertEqual((third['effort'],third['outcome']),('high','reported'))
+        # A run that reported nothing used an unknown amount, not none.
+        self.assertEqual(tokens(unknown),[None]*4);self.assertNotEqual(unknown['tokens']['reported'],third['tokens']['reported'])
+        version=tomllib.loads(Path(__file__).parent.with_name('Cargo.toml').read_text())['package']['version']
+        self.assertEqual({r['version'] for r in self.recorded()},{version})
+    def test_workspace_runs_are_recorded_with_their_tokens(self):
+        usage={'event':{'type':'turn.completed','usage':{'input_tokens':80,'cached_input_tokens':30,'output_tokens':4}}}
+        for kind in ['strategy','design']:
+            rid=self.api('POST',f'/{kind}/runs',{'model':'native','text':json.dumps([usage,{'command':f'{kind} note','text':'Read it'}]),'context':{'kind':'page'}})['id']
+            self.conversation(kind,rid,lambda r:r['state']=='waiting')
+            self.api('POST',f'/{kind}/runs/{rid}/end')
+        self.recorded_runs(2)
+        (self.root/'.solace/review-steps.json').write_text(json.dumps([usage,{'command':'review findings','text':'[]'}]))
+        with self.config.open('a') as f:f.write('\n[role_models.reviewer]\ndefault="native"\n\n[role_models.worker]\ndefault="native"\n')
+        self.api('POST','/system-reviews',{'kinds':['security']})
+        self.recorded_runs(3)
+        # The stand-in agent can't write release notes, so this run fails with nothing reported.
+        release=self.root/self.api('GET','/build/settings')['output']/'1.0.0';release.mkdir(parents=True)
+        (release/'release.json').write_text(json.dumps({'version':'1.0.0','time':1,'artifacts':[]}))
+        self.api('POST','/releases/1.0.0/notes')
+        runs=self.recorded_runs(4)
+        self.assertEqual([r['kind'] for r in runs],['strategy','design','system_review','notes'])
+        self.assertEqual([[r['tokens'][k] for k in ['input','cacheRead','output']] for r in runs],[[50,30,4]]*3+[[None]*3])
+        self.assertEqual(runs[3]['outcome'],'failed')
+    def test_an_agent_that_cannot_start_adds_no_tokens(self):
+        usage={'event':{'type':'turn.completed','usage':{'input_tokens':80,'cached_input_tokens':30,'output_tokens':4}}}
+        for count,kind in enumerate(['strategy','design'],1):
+            rid=self.api('POST',f'/{kind}/runs',{'model':'native','text':json.dumps([usage,{'say':'My reply'}]),'context':{'kind':'page'}})['id']
+            run=self.conversation(kind,rid,lambda r:r['state']=='waiting')
+            folder=Path(run['log']).with_suffix('')
+            end=time.monotonic()+30
+            while folder.exists() and time.monotonic()<end:time.sleep(.03)
+            # A folder where the next agent's settings go stops its launch before it has a log of its own.
+            (folder/'config.toml/taken').mkdir(parents=True)
+            self.api('POST',f'/{kind}/runs/{rid}/notes',{'text':'Go on'})
+            run=self.recorded_runs(count)[-1]
+            self.assertEqual(len(self.agents(rid)),1)
+            self.assertEqual((run['kind'],run['outcome']),(kind,'failed'))
+            self.assertEqual([run['tokens'][k] for k in ['input','cacheRead','output','reported']],[50,30,4,'complete'])
+    def test_main_actions_are_recorded_once_when_done(self):
+        def counted(name,method,url,body):
+            before=len(self.recorded())
+            reply=self.api(method,url,body)
+            self.assertEqual([(r['event'],r['action']) for r in self.recorded()[before:] if r['event'] in ('action','refused')],[('action',name)])
+            return reply
+        self.build_recipe([{'name':'root','run':['sh','-c','true']}])
+        build=counted('start build','POST','/builds',{})
+        self.assertEqual(self.wait_build(build['id'],lambda b:b['state']!='running')['state'],'passed')
+        screen={'id':'root','type':'screen','properties':{'width':'fill','height':'fill'}}
+        steps=[{'command':'design propose','text':json.dumps({'title':'Home','tab':'ui','operations':[{'op':'add','index':0,'element':screen}]})},
+               {'command':'design note','text':'Saved'}]
+        rid=counted('start design conversation','POST','/design/runs',{'model':'fake','text':json.dumps(steps)})['id']
+        self.wait_design_run(rid,lambda r:r['state']=='waiting')
+        design=self.api('GET','/designs')['designs'][0]['id']
+        counted('save design','POST',f'/designs/{design}/edit',{'operations':[{'op':'set','id':'root','field':'properties','property':'width','value':'hug'}]})
+        self.assertEqual(self.api('GET','/designs/'+design)['elements'][0]['properties']['width'],'hug')
+        counted('end design conversation','POST',f'/design/runs/{rid}/end',None)
+        counted('change agent settings','POST','/agent-settings',{'key':'detail','value':'thorough'})
+        self.assertIn('detail = "thorough"',self.config.read_text())
+        counted('change build settings','PUT','/build/settings',{'output':'shipped'})
+        self.assertEqual(self.api('GET','/build/settings')['output'],'shipped')
+        with self.config.open('a') as f:f.write('\n[role_models.reviewer]\ndefault="fake"\n')
+        (self.root/'.solace/review-steps.json').write_text(json.dumps([{'command':'review findings','text':'[]'}]))
+        review=counted('start system review','POST','/system-reviews',{'kinds':['security']})
+        self.assertEqual(self.api('GET','/system-reviews')[0]['id'],review['id'])
+        self.recorded_runs(2)
+    def test_a_run_a_restart_ends_is_recorded_once(self):
+        usage={'type':'result','usage':{'input_tokens':50,'cache_read_input_tokens':30,'cache_creation_input_tokens':20,'output_tokens':4}}
+        t=self.create([{'event':usage},{'command':'check'},{'until':'never'}]);self.action(t,'plan')
+        rid=self.action(t,'investigate',model='native-claude')['runs'][-1]['id']
+        self.assertTrue(wait_for(self.root/'.solace'/(rid+'.responses'),30))
+        self.restart();self.restart()
+        run=self.recorded_runs(1)[0]
+        self.assertEqual((run['kind'],run['outcome'],run['tokens']['input'],run['tokens']['output']),('investigate','server restarted',50,4))
+    def test_use_is_recorded_without_names_or_words(self):
+        steps=[{'command':'task ask','text':'Quokka question?','options':['wombat','numbat']},{'command':'task done echidna report'}]
+        for answer in [{'option':'wombat'},{'text':'platypus answer'}]:
+            t=self.api('POST','/tasks',{'title':'Zanzibar title','body':json.dumps(steps)})
+            self.api('POST','/tasks/'+t['id']+'/notes',{'text':'Capybara message'})
+            self.api('POST','/tasks/'+t['id']+'/notes',{'text':'Capybara again'})
+            self.action(t,'plan');self.action(t,'assign',model='fake')
+            q=self.wait(t,lambda x:x['questions'])['questions'][0]
+            self.assertTrue(q['time'])
+            self.api('POST',f"/tasks/{t['id']}/questions/{q['id']}",answer)
+            self.wait(t,lambda x:x['column']=='needs_review')
+        self.recorded_runs(2)
+        self.action(t,'plan','E7001')
+        label={r['workspace'] for r in self.recorded()}
+        self.restart()
+        self.api('POST','/features',{'title':'Okapi feature'})
+        counted=[(r['event'],r.get('action')) for r in self.recorded() if r['event'] in ('action','refused')]
+        self.assertEqual(counted,[('action','create task'),('action','task: plan'),('action','task: assign')]*2+[('refused','task: plan'),('action','add feature')])
+        self.assertEqual([(r['to'],r['number']) for r in self.recorded('message')],[('task',1),('task',2)]*2)
+        self.assertEqual([r['about'] for r in self.recorded('question')],['question']*2)
+        self.assertEqual([r['by'] for r in self.recorded('answer')],['option','text'])
+        self.assertEqual({r['workspace'] for r in self.recorded()},label);self.assertEqual(len(label),1)
+        held=json.dumps(self.recorded()).lower()
+        for name in ['zanzibar','quokka','wombat','echidna','platypus','capybara','okapi','fixture','fake','app.one',t['id'],self.tmp.name.lower()]:
+            self.assertNotIn(name,held)
+    def test_a_record_that_cannot_be_kept_changes_nothing(self):
+        t=self.completed([]);self.recorded_runs(1)
+        folder=self.config.parent/'log/usage'
+        month=next(folder.glob('*.jsonl'));kept=month.read_text()
+        month.write_text(kept+'{"half');(self.root/'.solace/usage.json').write_text('[damaged')
+        self.completed([])
+        end=time.monotonic()+30
+        while '"run"' not in month.read_text().split('{"half')[1] and time.monotonic()<end:time.sleep(.05)
+        self.assertTrue(month.read_text().startswith(kept))
+        month.write_text(month.read_text().replace('{"half\n',''))
+        self.recorded_runs(2)
+        month.unlink();folder.rmdir();folder.write_text('not a folder')
+        self.action(t,'approve')
+        self.assertEqual(self.completed([])['runs'][-1]['outcome'],'finished')
+        self.assertEqual(folder.read_text(),'not a folder')
+
     def test_a_director_brief_reaches_the_agent(self):
         # The fake agent can't judge wording, but the prompt it receives must carry the Director section.
-        config = self.root/'system.toml'
+        config = self.config
         config.write_text('involvement = "director"\n' + config.read_text())
         t = self.completed([])
         prompt = (self.root/'.solace'/(t['runs'][-1]['id']+'.prompt')).read_text()
@@ -1253,7 +1408,7 @@ class Board(unittest.TestCase):
         self.assertEqual(models['codex-gpt-6-fake']['efforts'],['low','medium','high'])
         self.assertTrue(models['codex-gpt-6-fake']['available'],json.dumps(models['codex-gpt-6-fake']))
         self.assertNotIn('codex-gpt-6-fake-hidden',models,'a hidden model is left out')
-        self.assertNotIn('gpt-6-fake',(self.root/'system.toml').read_text(),'no config change asked for the model')
+        self.assertNotIn('gpt-6-fake',self.config.read_text(),'no config change asked for the model')
         # Claude Code has no list command: the pick lists one entry per family —
         # the alias names the latest model, so a shipped exact preset gives way to it.
         self.assertNotIn('claude-opus-5-5',models,"the alias names the latest model")
@@ -1290,6 +1445,7 @@ class Board(unittest.TestCase):
         _,e=self.next_event(stream);self.assertIn('roleModels',e)
         _,e=self.next_event(stream);self.assertEqual(e,{'strategyRuns':[]})
         _,e=self.next_event(stream);self.assertEqual(e,{'designRuns':[]})
+        _,e=self.next_event(stream);self.assertEqual(e,{'systemReviews':[]})
         _,e=self.next_event(stream);self.assertEqual(e,{'designs':[]})
         # D-129: the tasks with no project follow the runs, marked.
         _,e=self.next_event(stream);self.assertEqual(e,{'noProject':True,'tasks':[]})
@@ -1580,6 +1736,7 @@ class Board(unittest.TestCase):
         _,e=self.next_event(stream);self.assertIn('roleModels',e)
         _,e=self.next_event(stream);self.assertEqual(e,{'strategyRuns':[]})
         _,e=self.next_event(stream);self.assertEqual(e,{'designRuns':[]})
+        _,e=self.next_event(stream);self.assertEqual(e,{'systemReviews':[]})
         _,e=self.next_event(stream);self.assertEqual(e,{'designs':[]})
         # D-129: the tasks with no project follow the runs, marked.
         _,e=self.next_event(stream);self.assertEqual(e,{'noProject':True,'tasks':[]})
@@ -1615,6 +1772,7 @@ class Board(unittest.TestCase):
         _,role_models=self.next_event(stream);self.assertIn('roleModels',role_models)
         _,runs=self.next_event(stream);self.assertEqual(runs,{'strategyRuns':[]})
         _,design_runs=self.next_event(stream);self.assertEqual(design_runs,{'designRuns':[]})
+        _,reviews=self.next_event(stream);self.assertEqual(reviews,{'systemReviews':[]})
         _,designs=self.next_event(stream);self.assertEqual(designs,{'designs':[]})
         # D-129: the tasks with no project follow the runs, marked.
         _,hp=self.next_event(stream);self.assertEqual(hp,{'noProject':True,'tasks':[]})
@@ -1639,6 +1797,7 @@ class Board(unittest.TestCase):
         self.assertIn('roleModels',self.next_event(stream)[1])
         self.assertEqual(self.next_event(stream)[1],{'strategyRuns':[]})
         self.assertEqual(self.next_event(stream)[1],{'designRuns':[]})
+        self.assertEqual(self.next_event(stream)[1],{'systemReviews':[]})
         self.assertEqual(self.next_event(stream)[1],{'designs':[]})
         self.assertEqual(self.next_event(stream)[1],{'noProject':True,'tasks':[]})
         p=self.api('POST','/personas',{'name':'  Ada  ','objectives':'Ship','tools':'Rust','concerns':'Risk','other':'Notes'})
@@ -1685,7 +1844,293 @@ class Board(unittest.TestCase):
     def replies(self,rid):
         p=self.root/'.solace'/(rid+'.responses')
         return [json.loads(l)['result']['content'][0]['text'] for l in p.read_text().splitlines()] if p.exists() else []
+    def converse(self,kind,steps):
+        return self.api('POST',f'/{kind}/runs',{'model':'fake','text':json.dumps(steps),'context':{'kind':'page'}})['id']
+    def conversation(self,kind,rid,predicate):
+        return (self.wait_run if kind=='strategy' else self.wait_design_run)(rid,predicate)
+    def agents(self,rid,count=0):
+        # The agents a conversation was given, once there are `count`.
+        p=self.root/'.solace'/(rid+'.agents')
+        read=lambda:[json.loads(l) for l in p.read_text().splitlines()] if p.exists() and p.read_text().endswith('\n') else []
+        end=time.monotonic()+30
+        while len(read())<count and time.monotonic()<end:time.sleep(.03)
+        self.assertGreaterEqual(len(read()),count)
+        return read()
+    def stays_at(self,rid,count):
+        time.sleep(.6)
+        self.assertEqual(len(self.agents(rid)),count)
+    def restart_notes(self,run):
+        return [n['text'] for n in run['notes'] if n['author']=='solace' and 'server restarted' in n['text']]
+    def as_agent(self,kind,rid,session,*command,text='',cwd=None):
+        # A command from the agent of `session`, as one that outlived its server sends it.
+        env={**self.env,'SOLACE_TASK':kind,'SOLACE_RUN':rid,'SOLACE_SESSION':session}
+        p=subprocess.Popen([BIN,*command],cwd=cwd or self.root,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        p.stdin.write(text);p.stdin.close()
+        return p
+    def said(self,p):
+        out=p.stdout.read();p.stdout.close();p.wait(timeout=30)
+        return out
+    def record(self,kind,rid):
+        return self.root/'.solace'/kind/'runs'/(rid+'.json')
 
+    def logged(self,rid,count=0):
+        # What the error log says of a run's agents and restarts, once there are `count` entries.
+        p=self.config.parent/'log/event.jsonl'
+        about=('run started','automatic retry','conversation kept open')
+        def read():
+            lines=p.read_text().splitlines(keepends=True) if p.exists() else []
+            entries=[json.loads(l) for l in lines if l.endswith('\n')]
+            return [e['message'] for e in entries if e.get('run')==rid and e['message'].startswith(about)]
+        end=time.monotonic()+30
+        while len(read())<count and time.monotonic()<end:time.sleep(.03)
+        return read()
+
+    def test_a_killed_servers_end_is_told_from_a_system_restart(self):
+        log=self.config.parent/'log/event.jsonl'
+        entries=lambda message:[e for e in map(json.loads,log.read_text().splitlines()) if e['message']==message]
+        def end(system_restarted=False,reason=None):
+            # Kills the server and starts the next one; how the log says the killed one ended.
+            started=entries('server started')[-1]
+            self.server.kill();self.server.wait(timeout=3)
+            self.server.stdout.close();self.server.stderr.close()
+            if system_restarted:
+                log.write_text(log.read_text().replace(started['systemStart'],'an-earlier-system-start'))
+            handed={'server':started['server'],'reason':reason}
+            self.serve(*(['--handoff',json.dumps(handed).encode().hex()] if reason else []))
+            stopped=entries('server stopped')[-1]
+            self.assertEqual(stopped['server'],started['server'])
+            self.assertGreaterEqual(stopped['stop']['lastAlive'],started['time'])
+            self.assertLessEqual(stopped['stop']['lastAlive'],stopped['time'])
+            return stopped['stop']['reason']
+        self.assertEqual(end(),'it ended unexpectedly')
+        self.assertEqual(end(system_restarted=True),'the computer or WSL restarted')
+        self.assertEqual(end(system_restarted=True,reason='the app replaced it'),'the app replaced it')
+
+    def test_a_waiting_conversation_survives_a_restart(self):
+        for kind in ['strategy','design']:
+            with self.subTest(kind):
+                rid=self.converse(kind,[{'command':kind+' note','text':'First answer'}])
+                self.conversation(kind,rid,lambda r:r['state']=='waiting')
+                old=self.agents(rid,1)[0]['session']
+                self.restart()
+                run=self.conversation(kind,rid,lambda r:True)
+                self.assertEqual((run['state'],run['notes'][1]['text'],self.restart_notes(run)),('waiting','First answer',['The Solace server restarted.']))
+                self.stays_at(rid,1)
+                kept=['run started',KEPT_UNUSED]
+                self.assertEqual(self.logged(rid,2),kept)
+                # The agent of the old server can't read, reply or take the next message.
+                count=len(run['notes'])
+                for command in [['view','app'],[kind,'note','Late reply'],[kind,'wait']]:
+                    self.assertIn('no longer yours',self.said(self.as_agent(kind,rid,old,*command)))
+                self.assertEqual(len(self.conversation(kind,rid,lambda r:True)['notes']),count)
+                self.api('POST',f'/{kind}/runs/{rid}/notes',{'text':'Second question'})
+                prompt=self.agents(rid,2)[1]['prompt']
+                self.assertIn('First answer',prompt);self.assertIn('Second question',prompt)
+                self.conversation(kind,rid,lambda r:r['state']=='waiting')
+                self.stays_at(rid,2)
+                self.assertEqual(self.logged(rid,3),kept+['run started'])
+                self.api('POST',f'/{kind}/runs/{rid}/end')
+
+    def test_a_proposal_is_approved_after_a_restart(self):
+        rid=self.converse('strategy',[{'command':'strategy task','text':json.dumps({'title':'Kept','body':'The whole body'})}])
+        question=self.wait_run(rid,lambda r:r['questions'])['questions'][0]
+        self.restart()
+        run=self.wait_run(rid,lambda r:True)
+        self.assertEqual((run['state'],[q['answer'] for q in run['questions']]),('waiting',[None]))
+        self.api('POST',f'/strategy/runs/{rid}/questions/{question["id"]}',{'option':'Approve'})
+        prompt=self.agents(rid,2)[1]['prompt'].split('Proposals so far')[1]
+        self.assertIn('The whole body',prompt);self.assertIn('Answer: Approved',prompt)
+        self.assertEqual([t['title'] for t in self.api('GET','/tasks')].count('Kept'),1)
+        self.api('POST',f'/strategy/runs/{rid}/end')
+
+    def test_a_working_conversation_is_retried_once_per_message(self):
+        for kind in ['strategy','design']:
+            with self.subTest(kind):
+                rid=self.converse(kind,[{'until':kind+'-go'},{'command':kind+' note','text':'Done'}])
+                old=self.agents(rid,1)[0]['session']
+                self.restart()
+                retry=self.agents(rid,2)[1]
+                self.assertTrue(retry['run']['restart_retried'])
+                expected=['run started','run started',RETRIED]
+                self.assertEqual(self.logged(rid,3),expected)
+                run=self.conversation(kind,rid,lambda r:True)
+                self.assertEqual((run['state'],len(self.restart_notes(run))),('running',1))
+                count=len(run['notes'])
+                for command in [['view','app'],[kind,'note','Late reply'],[kind,'wait']]:
+                    self.assertIn('no longer yours',self.said(self.as_agent(kind,rid,old,*command)))
+                self.assertEqual(len(self.conversation(kind,rid,lambda r:True)['notes']),count)
+                for restarts in [2,3]:
+                    self.restart()
+                    run=self.conversation(kind,rid,lambda r:True)
+                    self.assertEqual((run['state'],len(self.restart_notes(run))),('waiting',restarts))
+                    self.stays_at(rid,2)
+                    expected.append(KEPT_USED)
+                    self.assertEqual(self.logged(rid,len(expected)),expected)
+                self.api('POST',f'/{kind}/runs/{rid}/notes',{'text':'Another message'})
+                self.assertFalse(self.agents(rid,3)[2]['run']['restart_retried'])
+                self.restart()
+                self.assertTrue(self.agents(rid,4)[3]['run']['restart_retried'])
+                expected+=['run started','run started',RETRIED]
+                self.assertEqual(self.logged(rid,len(expected)),expected)
+                (self.root/'.solace'/(kind+'-go')).write_text('')
+                run=self.conversation(kind,rid,lambda r:r['state']=='waiting')
+                self.assertEqual([n['text'] for n in run['notes']].count('Done'),1)
+                self.api('POST',f'/{kind}/runs/{rid}/end')
+
+    def test_a_retry_whose_agent_cant_start_is_not_logged(self):
+        rids={kind:self.converse(kind,[{'until':'go'}]) for kind in ['strategy','design']}
+        for rid in rids.values():self.agents(rid,1)
+        self.stop()
+        settings=self.config.read_text()
+        self.config.write_text(settings.replace('run=["python3",','run=["solace-no-such-program",'))
+        self.assertNotEqual(self.config.read_text(),settings)
+        self.serve()
+        for kind,rid in rids.items():
+            with self.subTest(kind):
+                self.conversation(kind,rid,lambda r:r['state']=='ended')
+                self.assertNotIn(RETRIED,self.logged(rid))
+
+    def test_messages_saved_before_a_restart_are_not_lost(self):
+        for kind in ['strategy','design']:
+            with self.subTest(kind):
+                # A reply left while no server ran is the agent's turn: nothing is retried.
+                rid=self.converse(kind,[{'until':kind+'-go'}])
+                session=self.agents(rid,1)[0]['session']
+                self.stop()
+                self.said(self.as_agent(kind,rid,session,kind,'note','Queued reply'))
+                self.serve()
+                run=self.conversation(kind,rid,lambda r:True)
+                self.assertEqual((run['state'],[n['text'] for n in run['notes']].count('Queued reply')),('waiting',1))
+                self.stays_at(rid,1)
+                # A message saved but not handed over reaches a fresh agent, whose
+                # log is in the folder served now, wherever the run started.
+                self.stop()
+                path=self.record(kind,rid);run=json.loads(path.read_text())
+                run['notes'].append({'id':'late','author':'human','text':'Just before','time':1,'run':rid})
+                run['log']=str(self.root/'moved'/(rid+'.jsonl'))
+                path.write_text(json.dumps(run))
+                self.serve()
+                self.assertIn('Just before',self.agents(rid,2)[1]['prompt'])
+                self.assertFalse((self.root/'moved').exists())
+                self.assertEqual(json.loads(path.read_text())['log'],str(path.with_suffix('.jsonl')))
+                self.api('POST',f'/{kind}/runs/{rid}/end')
+
+    def test_a_design_change_is_not_made_twice_after_a_restart(self):
+        home=json.dumps({'title':'Home','tab':'ui','operations':[{'op':'add','index':0,'element':{'id':'root','type':'screen','properties':{'width':'fill','height':'fill'}}}]})
+        rid=self.converse('design',[{'command':'design propose','text':home},{'until':'go'}])
+        old=self.agents(rid,1)[0]['session']
+        end=time.monotonic()+30
+        while not self.replies(rid) and time.monotonic()<end:time.sleep(.03)
+        [design]=self.api('GET','/designs')['designs']
+        # A save that has begun when the server restarts waits for the save lock.
+        with (self.root/'.solace/design/lock').open('w') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            late=self.as_agent('design',rid,old,'design','propose',text=home.replace('Home','Late'),cwd=self.root/'src')
+            time.sleep(1)
+            self.assertIsNone(late.poll())
+            self.restart()
+        self.assertIn('no longer yours',self.said(late))
+        self.assertIn(f"- design:{design['id']} Home: version 1",self.agents(rid,2)[1]['prompt'])
+        self.assertNotIn('Late',[d['title'] for d in self.api('GET','/designs')['designs']])
+        self.api('POST',f'/design/runs/{rid}/end')
+
+    def test_a_refused_server_leaves_conversations_alone(self):
+        rid=self.converse('strategy',[{'until':'go'}])
+        self.agents(rid,1)
+        p=subprocess.run([BIN,'serve','--port','0'],cwd=self.root,env=self.env,text=True,capture_output=True,timeout=30)
+        self.assertNotEqual(p.returncode,0)
+        self.stays_at(rid,1)
+        run=self.wait_run(rid,lambda r:True)
+        self.assertEqual((run['state'],self.restart_notes(run)),('running',[]))
+        self.api('POST',f'/strategy/runs/{rid}/end')
+
+    def test_other_runs_still_end_at_a_restart(self):
+        t=self.create([{'until':'go'}]);self.action(t,'plan')
+        t=self.action(t,'investigate',model='fake')
+        self.stop()
+        records=[self.root/'.solace/system-reviews/r1.json',self.root/'.solace/release-notes/r2.json']
+        for path,kind in zip(records,['system_review','notes']):
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_text(json.dumps({'id':path.stem,'kind':kind,'model':'fake','state':'running','started':1,'log':'','context':{'kind':'page'},'notes':[],'questions':[]}))
+        self.serve()
+        t=self.get(t)
+        self.assertEqual((t['runs'][-1]['state'],t['runs'][-1]['outcome']),('ended','server restarted'))
+        self.assertIn('the Solace server restarted while an agent was working',json.dumps(t['attention']))
+        for path in records:
+            run=json.loads(path.read_text())
+            self.assertEqual((run['state'],run['outcome']),('ended','stopped'))
+            self.assertIn('the Solace server restarted while an agent was working',run['notes'][0]['text'])
+
+    def test_an_agent_cant_let_a_review_read_every_workspaces_log(self):  # D-266 point 7
+        self.only_the_human_turns_on('[error_log]\nreview_all_workspaces=true\n')
+    def test_an_agent_cant_offer_the_usage_review(self):  # D-270
+        self.only_the_human_turns_on('[usage]\nreview=true\n')
+        self.assertIn('usage',self.api('GET','/system-reviews/kinds'))
+    def only_the_human_turns_on(self,setting):
+        settings=self.root/'solace.toml';original=settings.read_text()
+        on={'command':'write solace.toml','text':original+setting}
+        t=self.assign([on,on,{'command':'task done done'}])
+        t=self.wait(t,lambda x:x['runs'][-1]['state']=='waiting');self.assertEqual(settings.read_text(),original)
+        self.api('POST',f'/tasks/{t["id"]}/questions/{t["questions"][0]["id"]}',{'option':'Reject'})
+        t=self.wait(t,lambda x:len(x['questions'])==2 and x['runs'][-1]['state']=='waiting');self.assertEqual(settings.read_text(),original)
+        self.api('POST',f'/tasks/{t["id"]}/questions/{t["questions"][1]["id"]}',{'option':'Approve'})
+        self.wait(t,lambda x:x['column']=='needs_review');self.assertEqual(settings.read_text(),on['text'])
+    def test_a_usage_review_reads_the_record_and_files_its_findings(self):  # D-270
+        with self.config.open('a') as f:f.write('\n[role_models.reviewer]\ndefault="fake"\n')
+        settings=self.root/'solace.toml';settings.write_text(settings.read_text()+'[usage]\nreview=true\n')
+        record=self.config.parent/'log/usage';record.mkdir(parents=True,exist_ok=True)
+        entry={'day':'2026-12-01','version':'0.2.11','workspace':'label-7f3a','event':'refused','action':'save design','code':'E7028'}
+        with (record/'2026-12.jsonl').open('a') as f:
+            for used in [entry,entry,{**entry,'action':'zebra-project'}]:f.write(json.dumps(used)+'\n')
+        finding={'kind':'usage','title':'Explain a refused save','body':'Refused twice in 0.2.11.'}
+        def review(last):
+            (self.root/'.solace/review-steps.json').write_text(json.dumps([{'command':'review usage'},last]))
+            rid=self.api('POST','/system-reviews',{'kinds':['usage']})['id']
+            end=time.monotonic()+30
+            while not (self.root/'.solace'/(rid+'.exited')).exists() and time.monotonic()<end:time.sleep(.05)
+            return self.replies(rid)
+        replies=review({'command':'review findings','text':json.dumps([finding])})
+        used=json.loads(replies[0])['uses']
+        [saves]=[u for u in used if u.get('action')=='save design']
+        self.assertEqual((saves['code'],saves['count'],saves['versions']),('E7028',2,{'0.2.11':2}))
+        for name in ['zebra-project','label-7f3a']:self.assertNotIn(name,replies[0])
+        self.assertEqual([(t['title'],t['column']) for t in self.api('GET','/tasks')],[('Explain a refused save','planning')])
+        review({'command':'review findings --too-little-use','text':'[]'})
+        self.assertEqual(len(self.api('GET','/tasks')),1)
+        self.assertRegex(self.api('GET','/system-reviews/log')['text'],r'- Findings: none\. Too little to judge: \d+ days and \d+ runs? recorded since 1 December 2026\.\n$')
+    def test_an_error_logs_review_reads_its_workspaces_log_and_files_its_findings(self):  # D-266 point 7
+        with self.config.open('a') as f:f.write('\n[role_models.reviewer]\ndefault="fake"\n')
+        log=self.config.parent/'log';log.mkdir(exist_ok=True)
+        with (log/'error.jsonl').open('a') as f:
+            for folder,message in [(self.root.resolve(),'our failure'),('/work/client','their failure')]:
+                f.write(json.dumps({'time':'2026-12-01T10:00:00+00:00','severity':'error','function':'app.f','message':message,'workspace':str(folder)})+'\n')
+        original=(self.root/'solace.toml').read_text()
+        finding={'kind':'error-logs','title':'Stop our failure','body':'Seen once.'}
+        steps=[{'command':'review log'},{'command':'write solace.toml','text':original+'[error_log]\nreview_all_workspaces=true\n'},
+               {'command':'review findings','text':json.dumps([finding])}]
+        (self.root/'.solace/review-steps.json').write_text(json.dumps(steps))
+        rid=self.api('POST','/system-reviews',{'kinds':['error-logs']})['id']
+        end=time.monotonic()+30
+        while not (self.root/'.solace'/(rid+'.exited')).exists() and time.monotonic()<end:time.sleep(.05)
+        replies=[json.loads(l)['result']['content'][0]['text'] for l in (self.root/'.solace'/(rid+'.responses')).read_text().splitlines()]
+        self.assertIn('our failure',replies[0]);self.assertNotIn('their failure',replies[0])
+        self.assertIn('E7010',replies[1]);self.assertEqual((self.root/'solace.toml').read_text(),original)
+        self.assertEqual([(t['title'],t['column']) for t in self.api('GET','/tasks')],[('Stop our failure','planning')])
+        self.assertEqual(self.api('GET','/system-reviews')[0]['kinds'],['error-logs'])
+    def test_a_review_whose_agent_quits_is_listed_as_failed_with_why(self):
+        body={'kinds':['security']}
+        refused=self.bare('POST','/system-reviews',{'Content-Type':'application/json'},json.dumps(body))
+        self.assertNotEqual(refused[0],200);self.assertIn('a model is required',json.loads(refused[1])['message'])
+        self.assertEqual(self.api('GET','/system-reviews'),[])
+        with self.config.open('a') as f:f.write('\n[role_models.reviewer]\ndefault="fake"\n')
+        (self.root/'.solace/review-steps.json').write_text('[]')
+        for count in [1,2]:
+            rid=self.api('POST','/system-reviews',body)['id']
+            end=time.monotonic()+30
+            while (review:=self.api('GET','/system-reviews')[0])['state']!='ended' and time.monotonic()<end:time.sleep(.05)
+            self.assertEqual((review['id'],review['state'],review['outcome']),(rid,'ended','failed'),review)
+            self.assertTrue(review['reason'],review)
+            self.assertEqual(len(self.api('GET','/system-reviews')),count)
     def test_strategy_runs_start_refuse_note_and_end(self):  # D-93, A19
         stream=self.stream()
         while 'vision' not in (e:=self.next_event(stream)[1]):pass
@@ -1928,6 +2373,29 @@ class Board(unittest.TestCase):
         ended=self.api('POST',f'/strategy/runs/{rid}/end')
         self.assertEqual((ended['outcome'],len(ended['notes'])),('planned',1));self.assertIn('Answer: Not applied: E7026',ended['notes'][0]['text'])
 
+    def test_strategy_decisions_wait_for_approval(self):  # D-254, D-255
+        steps=[{'command':'strategy decision','text':'## Toolchain\nUse Rust.\nWhy: fast.'},
+               {'command':'strategy decision','text':'## D-1 Languages\nUse Rust and Gleam.\nWhy: typed.'},
+               {'command':'strategy note','text':'Done proposing'}]
+        rid=self.api('POST','/strategy/runs',{'model':'fake','text':json.dumps(steps),'context':{'kind':'page'}})['id']
+        def asked(n):return self.wait_run(rid,lambda r:len(r['questions'])==n and r['state']=='waiting')['questions'][-1]
+        def records():return self.api('GET','/decisions')['decisions']
+        q=asked(1)
+        self.assertEqual((q['proposal']['kind'],q['options'],q['answer']),('decision',['Approve','Reject'],None))
+        self.assertEqual(records(),[])
+        self.api('POST',f'/strategy/runs/{rid}/questions/{q["id"]}',{'option':'Approve'})
+        self.assertEqual([(r['id'],r['title']) for r in records()],[('D-1','Toolchain')])
+        # A change names its record and carries the current wording.
+        q=asked(2)
+        self.assertEqual((q['proposal']['id'],q['proposal']['before']),('D-1',{'title':'Toolchain','body':'Use Rust.\nWhy: fast.'}))
+        self.api('POST',f'/strategy/runs/{rid}/questions/{q["id"]}',{'option':'Approve'})
+        self.assertEqual([(r['id'],r['title']) for r in records()],[('D-1','Languages')])
+        self.assertTrue(records()[0]['text'].endswith('\nUse Rust and Gleam.\nWhy: typed.'),records())
+        self.wait_run(rid,lambda r:r['state']=='waiting' and r['notes'][-1]['text']=='Done proposing')
+        out=self.replies(rid)
+        self.assertIn('Approved and added D-1 Toolchain',out[0]);self.assertIn('Approved and changed D-1 Languages',out[1])
+        self.api('POST',f'/strategy/runs/{rid}/end')
+
     def test_strategy_mid_work_notes_arrive_once_in_order(self):
         steps=[{'sleep':.4},{'command':'strategy note','text':'first plan'},
                {'sleep':.4},{'command':'strategy note','text':'second plan'},
@@ -2056,7 +2524,7 @@ class Board(unittest.TestCase):
 
     def test_a_usage_limit_makes_its_sign_ins_models_unavailable(self):
         # A model on Codex's own sign-in (the fake codex, signed in by its key variable).
-        with (self.root/'system.toml').open('a') as f:
+        with self.config.open('a') as f:
             f.write('\n[[models]]\nid="signed-in"\nlabel="Signed in"\nagent="codex"\nmodel="fixture"\n')
         self.restart({'OPENAI_API_KEY':'test-key'})
         models={m['id']:m for m in self.api('GET','/models')}
@@ -2092,7 +2560,7 @@ class Board(unittest.TestCase):
     def test_the_agents_own_sign_in_status_decides_and_refresh_rechecks(self):
         # Codex's status command decides: OPENAI_API_KEY alone is not a sign-in.
         status=self.root/'status';status.write_text('out')
-        with (self.root/'system.toml').open('a') as f:
+        with self.config.open('a') as f:
             f.write('\n[[models]]\nid="signed-in"\nlabel="Signed in"\nagent="codex"\nmodel="fixture"\n')
             f.write('\n[[models]]\nid="gateway"\nlabel="Gateway"\nagent="claude"\nmodel="x"\nendpoint={kind="anthropic",base_url="http://localhost:1"}\n')
         self.restart({'SOLACE_FAKE_STATUS':str(status)})
@@ -2129,9 +2597,91 @@ class Board(unittest.TestCase):
         models={m['id']:m for m in self.api('POST','/models/try-again',{})}
         self.assertTrue(models['gateway']['available'],models['gateway'])
 
+    def test_plan_usage_follows_a_run_and_outlasts_a_restart(self):
+        status=self.root/'status';status.write_text('in')
+        with self.config.open('a') as f:
+            f.write('\n[[models]]\nid="signed-in"\nlabel="Signed in"\nagent="claude"\nmodel="fixture"\n')
+        self.restart({'SOLACE_FAKE_STATUS':str(status)})
+        def limits():return {a['agent']:a['limits'] for a in self.api('GET','/plan-usage')}
+        def until(predicate):
+            end=time.monotonic()+10
+            while not predicate(limits()) and time.monotonic()<end:time.sleep(.05)
+            return limits()
+        reset=int(time.time())+3600
+        def event(used):
+            return {'event':{'type':'rate_limit_event','rate_limit_info':{'status':'allowed','resetsAt':reset,'rateLimitType':'five_hour',
+                'unifiedWindows':{'five_hour':{'utilization':used,'resetsAt':reset},'seven_day':{'utilization':.15,'resetsAt':reset+60}}}}}
+        def run(model,*steps):
+            t=self.create(list(steps));self.action(t,'plan');self.action(t,'assign',model=model)
+            return t
+        def ended(t):return self.wait(t,lambda x:x['runs'][-1]['state']=='ended')
+        self.assertEqual(limits(),{'codex':[],'claude':[]})
+        # The reading arrives while its run is still going, and isn't a step of the run.
+        t=run('signed-in',event(.09),{'until':'go'},{'exit':1})
+        read={'codex':[],'claude':[{'name':'5-hour','percent':9.0,'resets':reset},{'name':'7-day','percent':15.0,'resets':reset+60}]}
+        self.assertEqual(until(lambda l:l['claude']),read)
+        live=self.api('GET',f"/tasks/{t['id']}/runs/{self.get(t)['runs'][-1]['id']}")
+        self.assertEqual(live['state'],'running')
+        self.assertNotIn('rate_limit',json.dumps(live['transcript']))
+        (self.root/'.solace/go').write_text('')
+        ended(t)
+        # A model on its own endpoint has no plan.
+        ended(run('native-claude',event(.99),{'exit':1}))
+        self.assertEqual(limits(),read)
+        self.restart()
+        self.assertEqual(limits(),read)
+        # A signed-out program is left out, and so is one whose sign-in a run found expired.
+        status.write_text('out');self.api('POST','/models/try-again',{})
+        self.assertEqual(limits(),{})
+        status.write_text('in');self.api('POST','/models/try-again',{})
+        self.assertEqual(limits(),read)
+        run('signed-in',{'exit':1,'error':'Failed to authenticate: OAuth session expired and could not be refreshed'})
+        self.assertEqual(until(lambda l:'claude' not in l),{'codex':[]})
+
+    def test_codex_is_asked_for_its_plan_limits_while_signed_in(self):
+        status=self.root/'status';status.write_text('out')
+        reply=Path(self.tmp.name)/'codex-limits.json';asked=reply.with_suffix('.asked')
+        reset=int(time.time())+3600
+        primary={'usedPercent':25,'windowDurationMins':300,'resetsAt':reset}
+        secondary={'usedPercent':60,'windowDurationMins':10080,'resetsAt':reset+60}
+        def answers(primary,secondary):reply.write_text(json.dumps({'result':{'rateLimits':{'primary':primary,'secondary':secondary}}}))
+        def limits():return {a['agent']:a['limits'] for a in self.api('GET','/plan-usage')}
+        def until(expected):
+            end=time.monotonic()+10
+            while limits().get('codex')!=expected and time.monotonic()<end:time.sleep(.05)
+            self.assertEqual(limits().get('codex'),expected)
+        def requests():return [json.loads(l) for l in asked.read_text().splitlines()] if asked.exists() else []
+        answers(primary,secondary)
+        self.restart({'SOLACE_FAKE_STATUS':str(status),'SOLACE_FAKE_LIMITS':str(reply)})
+        # Signed out, it is neither listed nor asked, however long a run takes meanwhile.
+        self.assertNotIn('codex',limits())
+        t=self.create([{'exit':1}]);self.action(t,'plan');self.action(t,'assign',model='fake')
+        self.wait(t,lambda x:x['runs'][-1]['state']=='ended')
+        self.assertNotIn('codex',limits())
+        self.assertEqual(requests(),[])
+        status.write_text('in');self.api('POST','/models/try-again',{})
+        read=[{'name':'5-hour','percent':25.0,'resets':reset},{'name':'7-day','percent':60.0,'resets':reset+60}]
+        until(read)
+        for _ in range(5):limits()
+        self.assertEqual(len(requests()),1)
+        self.assertNotIn('params',requests()[0])
+        # While Codex is silent, the pages get the last reading at once.
+        reply.write_text('');self.restart()
+        self.assertEqual(limits()['codex'],read)
+        end=time.monotonic()+10
+        while len(requests())<2 and time.monotonic()<end:time.sleep(.05)
+        self.assertEqual(len(requests()),2)
+        self.assertEqual(limits()['codex'],read)
+        # An error or an unreadable answer leaves the limits unknown; a good one replaces them all.
+        unknown=[{'name':n,'percent':None,'resets':None} for n in ('5-hour','7-day')]
+        for bad in ({'error':{'code':-32600,'message':'chatgpt authentication required to read rate limits'}},{'result':'soon'}):
+            reply.write_text(json.dumps(bad));self.restart();until(unknown)
+            answers(primary,secondary);self.restart();until(read)
+        answers(primary,None);self.restart();until(read[:1])
+
     def test_a_claude_key_overrides_a_signed_out_status(self):
         # Claude Code's key is a sign-in even when the program answers signed out.
-        with (self.root/'system.toml').open('a') as f:
+        with self.config.open('a') as f:
             f.write('\n[[models]]\nid="claude-key"\nlabel="Claude key"\nagent="claude"\nmodel="fixture"\n')
         status=self.root/'status';status.write_text('out')
         # A key makes discovery ask Anthropic for its models; keep that call offline.
@@ -2146,10 +2696,10 @@ class Board(unittest.TestCase):
 
     def test_a_plain_discussion_reply_clears_a_limit_mark(self):
         # A mark whose reset has passed leaves the model available but stays until an answer.
-        with (self.root/'system.toml').open('a') as f:
+        with self.config.open('a') as f:
             f.write('\n[[models]]\nid="signed-in"\nlabel="Signed in"\nagent="codex"\nmodel="fixture"\n')
         self.stop()
-        limits=self.root/'agent-holds.json'
+        limits=self.config.with_name('agent-holds.json')
         limits.write_text(json.dumps({'codex':{'reason':'Codex usage limit reached','until':1,'time':1}}))
         self.env['OPENAI_API_KEY']='test-key'
         self.serve()
@@ -2163,10 +2713,10 @@ class Board(unittest.TestCase):
 
     def test_a_plain_strategy_reply_clears_a_limit_mark(self):
         # A strategy agent that answers in plain text took its turn (`planned`), like a discussion.
-        with (self.root/'system.toml').open('a') as f:
+        with self.config.open('a') as f:
             f.write('\n[[models]]\nid="signed-in"\nlabel="Signed in"\nagent="codex"\nmodel="fixture"\n')
         self.stop()
-        limits=self.root/'agent-holds.json'
+        limits=self.config.with_name('agent-holds.json')
         limits.write_text(json.dumps({'codex':{'reason':'Codex usage limit reached','until':1,'time':1}}))
         self.env['OPENAI_API_KEY']='test-key'
         self.serve()

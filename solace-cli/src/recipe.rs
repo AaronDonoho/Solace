@@ -441,7 +441,7 @@ mod tests;
 /// Why an output needs its steps run (D-242): its fingerprint is missing or unreadable, the output
 /// changed, or a source part changed since the fingerprint was written. `None` when it is current.
 fn fingerprint_change(root: &Path, output: &str, parts: &[(String, PathBuf)], sources: &Value) -> Option<String> {
-    let name = format!("{output}.fingerprint");
+    let name = fingerprint_name(output);
     let bytes = match fs::read(root.join(&name)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(format!("{name} is missing")),
@@ -475,8 +475,8 @@ pub(crate) fn write_fingerprints(root: &Path, outputs: &[String], sources: &Valu
     for output in outputs {
         let Ok(bytes) = fs::read(root.join(output)) else { continue };
         let record = json!({"output": sha256(bytes), "sources": sources});
-        let name = format!("{output}.fingerprint");
-        crate::fsx::write_atomic(&root.join(name), format!("{}\n", serde_json::to_string_pretty(&record).unwrap()))?;
+        let file = root.join(fingerprint_name(output));
+        crate::fsx::write_atomic(&file, format!("{}\n", serde_json::to_string_pretty(&record).unwrap()))?;
     }
     Ok(())
 }
@@ -500,4 +500,9 @@ pub fn resolved(top: &Path, r: &Recipe) -> Vec<String> {
         Some(version) => outputs_at(&r.outputs, &version),
         None => r.outputs.clone(),
     }
+}
+
+/// The file beside `output` that holds its fingerprint.
+pub(crate) fn fingerprint_name(output: &str) -> String {
+    format!("{output}.fingerprint")
 }

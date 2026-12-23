@@ -74,6 +74,14 @@ pub type Model {
     connected: Bool,
     caught_up: Bool,
     replay: List(String),
+    /// The held messages being applied over several turns, oldest first.
+    due: List(String),
+    /// What came while `due` was being applied, newest first: it is news,
+    /// and waits its turn after them.
+    arrived: List(String),
+    /// The number of the latest turn, so one left from a closed stream is
+    /// ignored.
+    turn: Int,
     /// The live messages about the open task, numbered, oldest first, handed
     /// to its `<solace-task>` so it needs no stream of its own.
     live: List(#(Int, String)),
@@ -204,6 +212,8 @@ pub type Msg {
   WorkflowLoaded(String, String)
   Live(String)
   CaughtUp
+  /// Turn number `n` of applying the held messages.
+  NextTurn(Int)
   /// A row: its task opens below the list.
   Open(String, String)
   /// A link (D-98, D-122): the shell asks to show a record, scrolled into
@@ -682,6 +692,9 @@ pub fn new(tab: Tab) -> Model {
     connected: False,
     caught_up: False,
     replay: [],
+    due: [],
+    arrived: [],
+    turn: 0,
     live: [],
     live_n: 0,
     vision: Document("", ""),
@@ -753,7 +766,7 @@ fn get(model: Model, path: String, msg: fn(String) -> Msg) -> Effect(Msg) {
 /// replays every project's `{workflow}` and `{tasks}`, then the features and
 /// milestones (Spec 15): the root's own `GET /tasks` holds only its project.
 fn start(model: Model) -> #(Model, Effect(Msg)) {
-  let model = Model(..stop(model), caught_up: False, replay: [])
+  let model = Model(..stop(model), caught_up: False)
   let models = case model.models {
     [] -> get(model, "/models", ModelsLoaded)
     _ -> get(model, "/models", ModelsRefreshed)
@@ -800,12 +813,21 @@ fn start(model: Model) -> #(Model, Effect(Msg)) {
   )
 }
 
+/// Closes the event stream and drops its messages not yet applied, which the
+/// next stream replays; a turn still waiting is ignored.
 fn stop(model: Model) -> Model {
   case model.source {
     Some(source) -> solace_task.close_events(source)
     None -> Nil
   }
-  Model(..model, source: None)
+  Model(
+    ..model,
+    source: None,
+    replay: [],
+    due: [],
+    arrived: [],
+    turn: model.turn + 1,
+  )
 }
 
 fn error(text: String) -> String {
@@ -998,26 +1020,24 @@ fn projects_event(text: String) -> Bool {
 /// marks a task with no project (D-129), or it names none (the project
 /// list, features, milestones and role models).
 fn knows(model: Model, text: String) -> Bool {
-  projects_event(text)
+  result.is_ok(project_of(model, event_dir(model, text)))
+  || projects_event(text)
   || result.is_ok(records(model, text))
   || homeless_event(text)
-  || result.is_ok(project_of(model, event_dir(model, text)))
 }
 
-/// Applies the held messages whose project is listed; the others wait.
-fn settle(model: Model) -> Model {
-  case model.caught_up {
-    False -> model
-    True -> {
-      let #(known, unknown) =
-        list.partition(list.reverse(model.replay), fn(t) { knows(model, t) })
-      list.fold(
-        known,
-        Model(..model, replay: list.reverse(unknown)),
-        fn(m, text) { hand(live(m, text), text) },
-      )
-    }
-  }
+/// Starts applying the held messages whose project is listed; the others wait
+/// for the project list to name it.
+fn settle(model: Model) -> #(Model, Effect(Msg)) {
+  let #(known, unknown) =
+    list.partition(list.reverse(model.replay), fn(t) { knows(model, t) })
+  apply_due(
+    Model(
+      ..model,
+      replay: list.reverse(unknown),
+      due: list.append(model.due, known),
+    ),
+  )
 }
 
 /// Whether a live message is for the open task's details: its own update
@@ -3544,16 +3564,23 @@ fn connection_events(model: Model, msg: Msg) -> Option(#(Model, Effect(Msg))) {
       Some(#(Model(..model, source: Some(source)), effect.none()))
     ProjectsLoaded(text) ->
       Some(case json.parse(text, projects_decoder()) {
-        Ok(#(workspace, projects)) -> #(
-          settle(
-            Model(..model, projects: projects, workspace: workspace, error: ""),
-          ),
-          effect.batch(
-            list.map(projects, fn(p) {
-              get(model, p.base <> "/workflow", WorkflowLoaded(p.dir, _))
-            }),
-          ),
-        )
+        Ok(#(workspace, projects)) -> {
+          let model =
+            Model(..model, projects: projects, workspace: workspace, error: "")
+          let #(model, turns) = case model.caught_up || model.due != [] {
+            True -> settle(model)
+            False -> #(model, effect.none())
+          }
+          #(
+            model,
+            effect.batch([
+              turns,
+              ..list.map(projects, fn(p) {
+                get(model, p.base <> "/workflow", WorkflowLoaded(p.dir, _))
+              })
+            ]),
+          )
+        }
         Error(_) -> #(Model(..model, error: error(text)), effect.none())
       })
     WorkflowLoaded(dir, text) ->
@@ -3564,7 +3591,9 @@ fn connection_events(model: Model, msg: Msg) -> Option(#(Model, Effect(Msg))) {
         )
         Error(_) -> #(Model(..model, error: error(text)), effect.none())
       })
-    // What a new connection missed is replayed, then applied at once.
+    Live(text) if model.due != [] ->
+      Some(#(Model(..model, arrived: [text, ..model.arrived]), effect.none()))
+    // What a new connection missed is held until the stream has sent it all.
     Live(text) if !model.caught_up ->
       Some(#(Model(..model, replay: [text, ..model.replay]), effect.none()))
     Live(text) -> {
@@ -3593,26 +3622,9 @@ fn connection_events(model: Model, msg: Msg) -> Option(#(Model, Effect(Msg))) {
         False -> #(Model(..model, replay: [text, ..model.replay]), fx)
       })
     }
-    CaughtUp -> {
-      let #(model, more) = catch_up(model)
-      case more {
-        True ->
-          Some(#(
-            model,
-            effect.from(fn(send) { after(0, fn() { send(CaughtUp) }) }),
-          ))
-        False -> {
-          let model = restore_forms(resync(Model(..model, caught_up: True)))
-          Some(#(
-            model,
-            effect.batch([
-              get(model, "/models", ModelsRefreshed),
-              get(model, "/role-models", RoleModelsLoaded),
-            ]),
-          ))
-        }
-      }
-    }
+    CaughtUp -> Some(settle(Model(..model, caught_up: False)))
+    NextTurn(n) if n == model.turn -> Some(apply_due(model))
+    NextTurn(_) -> Some(#(model, effect.none()))
     _ -> None
   }
 }
@@ -5135,38 +5147,6 @@ fn choose_plan_model(model: Model) -> Model {
   }
 }
 
-/// Applies one held message, so a large replay lands across turns and the page
-/// can answer a click; `True` means another known message waits.
-fn catch_up(model: Model) -> #(Model, Bool) {
-  let #(found, rest) = first_known(model, list.reverse(model.replay))
-  let model = Model(..model, replay: list.reverse(rest))
-  case found {
-    None -> #(model, False)
-    Some(text) -> {
-      let model = hand(live(model, text), text)
-      #(model, list.any(rest, fn(t) { knows(model, t) }))
-    }
-  }
-}
-
-/// The oldest held message whose project is listed, and the others in order.
-fn first_known(
-  model: Model,
-  texts: List(String),
-) -> #(Option(String), List(String)) {
-  case texts {
-    [] -> #(None, [])
-    [text, ..rest] ->
-      case knows(model, text) {
-        True -> #(Some(text), rest)
-        False -> {
-          let #(found, kept) = first_known(model, rest)
-          #(found, [text, ..kept])
-        }
-      }
-  }
-}
-
 /// One record in the board's decision log.
 pub type Decision {
   Decision(id: String, title: String, text: String)
@@ -5249,5 +5229,43 @@ fn decisions_view(model: Model) -> List(Element(Msg)) {
       html.p([attribute.role("alert")], [html.text(message)]),
       html.ul([], recorded),
     ]
+  }
+}
+
+/// Applies one due message and schedules the next turn, so the page can answer
+/// a click between them, or finishes when none is left.
+fn apply_due(model: Model) -> #(Model, Effect(Msg)) {
+  let turn = model.turn + 1
+  let model = Model(..model, turn: turn)
+  let model = case model.due {
+    [] -> model
+    [text, ..later] -> hand(live(Model(..model, due: later), text), text)
+  }
+  case model.due {
+    [] -> settled(model)
+    _ -> #(
+      model,
+      effect.from(fn(send) { after(0, fn() { send(NextTurn(turn)) }) }),
+    )
+  }
+}
+
+/// Every due message is applied: the stream is caught up, and what arrived
+/// meanwhile is applied as live.
+fn settled(model: Model) -> #(Model, Effect(Msg)) {
+  let arrived = list.reverse(model.arrived)
+  let model = Model(..model, arrived: [])
+  let news =
+    effect.from(fn(send) { list.each(arrived, fn(text) { send(Live(text)) }) })
+  case model.caught_up {
+    True -> #(model, news)
+    False -> #(
+      restore_forms(resync(Model(..model, caught_up: True))),
+      effect.batch([
+        get(model, "/models", ModelsRefreshed),
+        get(model, "/role-models", RoleModelsLoaded),
+        news,
+      ]),
+    )
   }
 }

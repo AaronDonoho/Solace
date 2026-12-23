@@ -1,0 +1,20 @@
+{
+  "archivedTime": null,
+  "body": "Show each signed-in agent program's plan usage at the right end of the top menu, on every page.\n\n**What the human sees**\n- One small bar per signed-in agent program, with its name and the percentage used of its fullest limit.\n- Hovering over it shows each limit the program reports, its percentage used and its reset time. No click is needed.\n- Green below 50%, yellow from 50%, red from 80%. The reset time shows from 50%, as a countdown such as `2h15m`.\n- A program that is not signed in is not shown. With none signed in, the menu looks as it does today.\n- A signed-in program with no known percentage says \"not reported\".\n\n**How it works**\n- It draws whatever programs and limits the server lists, with no code specific to Claude Code or Codex.\n- It updates while the page is open, without a reload.\n\n**Where it fits**\nThe menu is `frontend.view`.\n\n**Done when**\nTests cover the color limits, the fullest limit being chosen, the reset countdown, an unknown percentage, a program that is not signed in, and two programs at once.",
+  "closedTime": 1797589850,
+  "column": "complete",
+  "createdTime": 1797578990,
+  "dependsOn": [
+    "b83f6a48da59c3d2"
+  ],
+  "feature": "5e66292c378e750b",
+  "home": "solace-cli/frontend",
+  "id": "bc9d1d03683d9560",
+  "links": [],
+  "milestone": null,
+  "rank": 24.0,
+  "scope": [
+    "solace-cli/frontend"
+  ],
+  "title": "usage: meter in the top menu"
+}

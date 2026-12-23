@@ -94,7 +94,7 @@ fn open_project(app: AppHandle, root: String, mode: String) -> Result<u16, Strin
         normalize_root(PathBuf::from(root))
     };
     let server = app.state::<workspaces::Server>();
-    open(
+    let opened = open(
         &server,
         &root,
         &mode,
@@ -109,7 +109,11 @@ fn open_project(app: AppHandle, root: String, mode: String) -> Result<u16, Strin
                 }
             },
         ),
-    )
+    );
+    if let Err(e) = &opened {
+        sidecar::report(&root, &format!("opening the project: {e}"));
+    }
+    opened
 }
 
 fn main() {
@@ -133,6 +137,9 @@ fn main() {
         .setup(|app| {
             let preferences = app.path().app_config_dir()?.join("preferences.json");
             app.manage(preferences::Store::open(preferences));
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_title(&start_title(&app.package_info().version.to_string()));
+            }
             let open = MenuItem::with_id(app, "open", "Open board", true, None::<&str>)?;
             let workspace =
                 MenuItem::with_id(app, "workspace", "Open workspace", true, None::<&str>)?;
@@ -189,7 +196,7 @@ fn main() {
                 } else if let Some(closed) = workspaces::close_window(&server, label) {
                     remember_size(window);
                     if !closed.browser {
-                        sidecar::stop(closed.child);
+                        sidecar::stop(closed.child, "its window was closed");
                     }
                     if !other_visible(&app, label) && !workspaces::browser_open(&server) {
                         app.exit(0);
@@ -314,11 +321,14 @@ fn normalize_root(root: PathBuf) -> PathBuf {
     root.canonicalize().unwrap_or(root)
 }
 
-/// A board window's title: the workspace folder's name.
-fn workspace_title(root: &Path) -> String {
-    root.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Solace".to_string())
+/// A board window's title: the workspace folder's name and the app's version,
+/// naming the app too unless the folder already does.
+fn workspace_title(root: &Path, version: &str) -> String {
+    match root.file_name().map(|name| name.to_string_lossy()) {
+        None => start_title(version),
+        Some(name) if name.eq_ignore_ascii_case("solace") => format!("{name} - {version}"),
+        Some(name) => format!("{name} - Solace {version}"),
+    }
 }
 
 /// Opens `root`'s board in a new window labeled for its workspace.
@@ -329,7 +339,10 @@ fn open_board_window(app: &AppHandle, root: &Path, port: u16) -> Result<(), Stri
     let preferences = app.state::<preferences::Store>();
     let (width, height) = preferences.size();
     WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
-        .title(workspace_title(root))
+        .title(workspace_title(
+            root,
+            &app.package_info().version.to_string(),
+        ))
         .inner_size(width, height)
         .initialization_script(preferences::seed_script(&preferences.settings()))
         .on_page_load(|window, payload| {
@@ -362,8 +375,13 @@ fn other_visible(app: &AppHandle, label: &str) -> bool {
 
 #[test]
 fn workspace_title_test() {
-    assert_eq!(workspace_title(Path::new("/work/Project A")), "Project A");
-    assert_eq!(workspace_title(Path::new("/")), "Solace");
+    let title = |root: &str| workspace_title(Path::new(root), "1.2.3");
+    assert_eq!(title("/work/solace"), "solace - 1.2.3");
+    assert_eq!(title("/work/Solace"), "Solace - 1.2.3");
+    assert_eq!(title("/work/SOLACE"), "SOLACE - 1.2.3");
+    assert_eq!(title("/work/Project A"), "Project A - Solace 1.2.3");
+    assert_eq!(title("/work/solace-app"), "solace-app - Solace 1.2.3");
+    assert_eq!(title("/"), "Solace - 1.2.3");
 }
 
 #[cfg(unix)]
@@ -381,10 +399,10 @@ fn root_normalization_test() {
     let _ = fs::remove_dir_all(&base);
 }
 
-/// Stops every server the app started for a workspace.
+/// Stops every server the app started for a workspace, as the app closes.
 fn stop_workspaces(server: &workspaces::Server) {
     for child in workspaces::stop_all(server) {
-        sidecar::stop(child);
+        sidecar::stop(child, "the app was closed");
     }
 }
 
@@ -434,7 +452,7 @@ fn open(
         port
     } else {
         match workspaces::take_workspace_child(server, root) {
-            Ok(child) => stop(child),
+            Ok(child) => stop(child, REPLACED_ON_OPEN),
             Err(_) => {
                 return Err("This project is starting up again; try again in a moment.".to_string());
             }
@@ -446,19 +464,17 @@ fn open(
                 return Err(e);
             }
         };
-        stop(workspaces::set_workspace_server(
-            server,
-            root,
-            Some(child),
-            port,
-        ));
+        stop(
+            workspaces::set_workspace_server(server, root, Some(child), port),
+            REPLACED_ON_OPEN,
+        );
         switching = true;
         fresh = true;
         port
     };
     let shown = show(root, port, mode, switching);
     let (shown, child) = workspaces::finish_open(server, root, fresh, shown);
-    stop(child);
+    stop(child, "its window couldn't be shown");
     shown?;
     if mode == "browser" {
         workspaces::mark_browser(server, root);
@@ -643,9 +659,9 @@ fn a_failed_show_after_a_fresh_start_stops_its_server() {
                 let child = Command::new("sleep").arg("30").spawn().unwrap();
                 Ok((child, 4042))
             },
-            |child| {
+            |child, why| {
                 stopped |= child.is_some();
-                sidecar::stop(child)
+                sidecar::stop(child, why)
             },
             |_, _, _, _| Err("no window".into()),
             || {},
@@ -661,7 +677,8 @@ fn a_failed_show_after_a_fresh_start_stops_its_server() {
 struct Steps<'a> {
     running: Box<dyn FnOnce(&Path) -> Option<u16> + 'a>,
     start: Box<dyn FnOnce(&Path, u16) -> Result<(Child, u16), String> + 'a>,
-    stop: Box<dyn FnMut(Option<Child>) + 'a>,
+    /// Stops a server, saying why.
+    stop: Box<dyn FnMut(Option<Child>, &str) + 'a>,
     show: Box<dyn FnOnce(&Path, u16, &str, bool) -> Result<(), String> + 'a>,
     hide: Box<dyn FnOnce() + 'a>,
 }
@@ -670,7 +687,7 @@ struct Steps<'a> {
 fn open_steps<'a>(
     running: impl FnOnce(&Path) -> Option<u16> + 'a,
     start: impl FnOnce(&Path, u16) -> Result<(Child, u16), String> + 'a,
-    stop: impl FnMut(Option<Child>) + 'a,
+    stop: impl FnMut(Option<Child>, &str) + 'a,
     show: impl FnOnce(&Path, u16, &str, bool) -> Result<(), String> + 'a,
     hide: impl FnOnce() + 'a,
 ) -> Steps<'a> {
@@ -833,4 +850,17 @@ fn remember_size(window: &tauri::Window) {
 #[tauri::command]
 fn save_setting(app: AppHandle, key: String, value: String) -> Result<(), String> {
     app.state::<preferences::Store>().set_setting(&key, &value)
+}
+
+/// Why opening a project stopped a server it had that no longer answered.
+const REPLACED_ON_OPEN: &str = "the app replaced it as its project opened";
+
+/// The start screen's window title.
+fn start_title(version: &str) -> String {
+    format!("Solace - {version}")
+}
+
+#[test]
+fn start_title_test() {
+    assert_eq!(start_title("1.2.3"), "Solace - 1.2.3");
 }

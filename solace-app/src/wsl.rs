@@ -180,11 +180,15 @@ pub(crate) fn running_port(root: &Path) -> Option<u16> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
-/// The command that serves `root` until its input closes. The app keeps that
-/// input open for as long as it wants the server, and Windows closes it when
-/// the app crashes, so the server never outlives the app.
-pub(crate) fn serve(root: &Path, port: u16) -> Command {
-    desktop(&["serve", &root.to_string_lossy(), &port.to_string()])
+/// The command that serves `root`, with `solace serve`'s `options`, until its
+/// input closes. The app keeps that input open for as long as it wants the
+/// server, and Windows closes it when the app crashes, so the server never
+/// outlives the app.
+pub(crate) fn serve(root: &Path, port: u16, options: &[String]) -> Command {
+    let (root, port) = (root.to_string_lossy(), port.to_string());
+    let mut argv = vec!["serve", &root, &port];
+    argv.extend(options.iter().map(String::as_str));
+    desktop(&argv)
 }
 
 /// `port`, or a free one when a Windows program holds it (or `port` is 0). A

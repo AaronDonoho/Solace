@@ -33,6 +33,7 @@ mod tests;
 use crate::workspace;
 use crate::scope;
 use crate::fsx;
+use crate::usage;
 use crate::view;
 use crate::migrate;
 use crate::workspace::NewProject;
@@ -59,7 +60,6 @@ use crate::board::agents::check;
 use crate::board::setup::languages;
 use crate::board::agents::refresh_all;
 use crate::board::task_model::recover_project;
-
 /// What one `solace serve` shows: the projects of one Solace root (D-57),
 /// each held by this server alone. The root's own project (`.`) answers at
 /// `/`; the others under `/p/<dir>`.
@@ -74,6 +74,8 @@ pub(crate) struct Board {
     /// The migration step running now, and the last one's failure (D-59).
     pub(crate) step: std::sync::Mutex<Option<String>>,
     pub(crate) failed: std::sync::Mutex<Option<String>>,
+    /// When this server started, for how long it ran when it stops.
+    pub(crate) started: std::time::Instant,
 }
 
 impl Board {
@@ -89,19 +91,16 @@ impl Board {
     /// Holds the project's serve lock for this server's life: a second
     /// server would end the first one's runs as a restart. `announce` says
     /// whether recovery logs the workflow; a project joining a served board
-    /// already has it in its stream's snapshot.
-    pub(crate) fn claim(&self, dir: &str, root: &Path, announce: bool) -> Result<(), Failure> {
+    /// already has it in its stream's snapshot. `why` is why the previous
+    /// server stopped, for the notes of the runs it left.
+    pub(crate) fn claim(&self, dir: &str, root: &Path, announce: bool, why: Option<&str>) -> Result<(), Failure> {
         let mut held = self.held.lock().unwrap();
         if held.contains_key(root) {
             return Ok(());
         }
-        let Some(f) = fsx::try_lock_file(&root.join(".solace/serve.lock"))? else {
-            let name = if dir == "." { root.display().to_string() } else { dir.to_string() };
-            return fail(format!("{name} is already served by another `solace serve`; stop that one first."));
-        };
-        record_port(&f, self.port);
+        let f = self.lock_project(dir, root)?;
         adopt_tasks(&scope::top(root), root)?;
-        recover_project(root, announce)?;
+        recover_project(root, announce, why)?;
         held.insert(root.to_path_buf(), f);
         Ok(())
     }
@@ -120,7 +119,7 @@ impl Board {
         let Some((dir, root)) = projects.into_iter().find(|(d, _)| *d == dir && d != ".") else {
             return err("E7001", format!("unknown project {dir}"));
         };
-        self.claim(&dir, &root, false)?;
+        self.claim(&dir, &root, false, None)?;
         let rest = &after[end..];
         Ok(Some((root, if rest.starts_with('/') { rest.to_string() } else { format!("/{rest}") })))
     }
@@ -219,6 +218,7 @@ impl Board {
                     // /proc/self/exe still runs this binary after a reinstall has replaced its file.
                     let exe = Path::new("/proc/self/exe");
                     let exe = if exe.exists() { exe.to_path_buf() } else { env::current_exe().unwrap_or_else(|_| "solace".into()) };
+                    crate::board::stops::log_stop(&me.top, crate::board::stops::MIGRATION, me.started);
                     let e = Command::new(exe).args(["serve", "--port", &me.port.to_string()]).current_dir(&at).exec();
                     *me.failed.lock().unwrap() = Some(format!("could not restart the server in {}: {e}", at.display()));
                 }
@@ -239,6 +239,8 @@ impl Board {
             ("GET", "/roles") => return Ok(crate::board::roles::api()),
             ("GET", "/agent-settings") => return crate::board::setup::agent_settings(),
             ("GET", "/role-models") => return crate::board::setup::role_models(),
+            ("GET", "/plan-usage") => return Ok(crate::board::plan_usage::api()),
+            ("GET", "/usage-summary") => return crate::usage_summary::api(url),
             ("GET", "/skills") => return Ok(crate::skills::api(&self.top)),
             ("POST", "/skills") => {
                 return crate::skills::save(&self.top, body).and_then(|_| Ok(crate::skills::api(&self.top)));
@@ -293,8 +295,10 @@ impl Board {
                 return crate::review_schedules::missed_api(&self.top, method, p);
             }
             ("POST", "/system-reviews") => return crate::system_reviews::start(&self.top, body),
-            ("GET", "/system-reviews") => return Ok(crate::system_reviews::past(&self.top)),
+            ("GET", "/system-reviews") => return Ok(crate::system_reviews::listed(&self.top)),
+            ("POST", "/system-reviews/read") => return crate::system_reviews::mark_read(&self.top),
             ("GET", "/system-reviews/log") => return crate::system_reviews::log(&self.top),
+            ("GET", "/system-reviews/kinds") => return Ok(json!(crate::system_reviews::offered(&self.top))),
             ("DELETE", p) if p.starts_with("/designs/") => {
                 let id = view::percent_decode(&p["/designs/".len()..]);
                 return crate::design::delete(&self.top, &id);
@@ -391,7 +395,7 @@ impl Board {
             _ => return err("E7001", "unknown route"),
         };
         let root = scope::path(&self.top, &dir);
-        if let Err(e) = self.claim(&dir, &root, false) {
+        if let Err(e) = self.claim(&dir, &root, false, None) {
             if dir != "." {
                 workspace::remove(&self.top, &dir)?;
             }
@@ -409,6 +413,7 @@ impl Board {
             port,
             step: Default::default(),
             failed: Default::default(),
+            started: std::time::Instant::now(),
         }
     }
 
@@ -476,6 +481,17 @@ impl Board {
             let _ = event(&s, json!({"workflow":w}));
         }
     }
+
+    /// Takes `root`'s serve lock and records this server's port in it;
+    /// refused while another server holds it.
+    pub(crate) fn lock_project(&self, dir: &str, root: &Path) -> Result<fs::File, Failure> {
+        let Some(f) = fsx::try_lock_file(&root.join(".solace/serve.lock"))? else {
+            let name = if dir == "." { root.display().to_string() } else { dir.to_string() };
+            return fail(format!("{name} is already served by another `solace serve`; stop that one first."));
+        };
+        record_port(&f, self.port);
+        Ok(f)
+    }
 }
 
 fn percent_encode(s: &str) -> String {
@@ -529,6 +545,7 @@ pub(crate) fn respond_json(req: tiny_http::Request, result: Result<Value, Failur
 }
 
 pub(crate) fn respond(req: tiny_http::Request, status: u16, value: Value) {
+    log_reply(&req, status, &value);
     let _ = req.respond(
         tiny_http::Response::from_string(value.to_string())
             .with_status_code(status)
@@ -589,7 +606,7 @@ impl Events {
         self.merged || self.streams.iter().any(|s| s.0 == ".")
     }
     /// The root's milestones, features, vision, personas, role models,
-    /// strategy runs and missed reviews as they are, after the tasks.
+    /// strategy runs, system reviews and missed reviews as they are, after the tasks.
     fn strategy_state(&self) -> String {
         if !self.at_root() {
             return String::new();
@@ -605,6 +622,7 @@ impl Events {
         };
         let runs = json!({"strategyRuns": crate::tasks::strategy_runs(top)});
         let design_runs = json!({"designRuns": crate::tasks::strategy::design_runs(top)});
+        let system_reviews = json!({"systemReviews": crate::system_reviews::listed(top)});
         let builds: Vec<Value> = crate::board::builds::listed(top);
         let builds = if builds.is_empty() { String::new() } else { format!("id: {id}\ndata: {}\n\n", json!({"builds": builds})) };
         let designs = match crate::design::listed(top) {
@@ -630,7 +648,7 @@ impl Events {
             format!("id: {id}\ndata: {}\n\n", json!({"missedReviews": missed}))
         };
         format!(
-            "id: {id}\ndata: {milestones}\n\nid: {id}\ndata: {features}\n\nid: {id}\ndata: {vision}\n\nid: {id}\ndata: {personas}\n\n{role_models}id: {id}\ndata: {runs}\n\nid: {id}\ndata: {design_runs}\n\n{designs}{builds}{missed}id: {id}\ndata: {homeless}\n\n"
+            "id: {id}\ndata: {milestones}\n\nid: {id}\ndata: {features}\n\nid: {id}\ndata: {vision}\n\nid: {id}\ndata: {personas}\n\n{role_models}id: {id}\ndata: {runs}\n\nid: {id}\ndata: {design_runs}\n\nid: {id}\ndata: {system_reviews}\n\n{designs}{builds}{missed}id: {id}\ndata: {homeless}\n\n"
         )
     }
     /// The workflow and tasks of the streams at `which`, as events.
@@ -912,27 +930,19 @@ pub(super) const SANS_700: &[u8] = include_bytes!("../../board/priv/fonts/ibm-pl
 pub(super) const MONO_400: &[u8] = include_bytes!("../../board/priv/fonts/ibm-plex-mono-latin-400-normal.woff2");
 
 pub(super) const APP_JS: &[u8] = include_bytes!("../../frontend/priv/app.js");
-pub fn serve(top: PathBuf, port: u16) -> Out {
+/// Serves the board at `top` on `port`. The desktop app names the start with
+/// `start_id` and hands over what it knew of the server before (`handoff`).
+pub fn serve(top: PathBuf, port: u16, start_id: Option<String>, handoff: Value) -> Out {
     if let Some(done) = migrate::recover_here(&top)? {
         return Ok(format!("{done}Run `solace serve` again from there.\n"));
     }
     let server = tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| Failure(e.to_string(), 1))?;
     let port = server.server_addr().to_ip().map_or(port, |a| a.port());
     let board = std::sync::Arc::new(crate::board::server::Board::new(top, port));
+    let why = record_start(&board, start_id, &handoff)?;
     for (dir, root) in board.projects()? {
-        board.claim(&dir, &root, true)?;
+        board.claim(&dir, &root, true, why.as_deref())?;
     }
-    // Once every project's tasks are in the root's store, the task server
-    // applies what its inbox holds and takes over (D-77).
-    tasks::start(&board.top)?;
-    tasks::end_strategy_runs(&board.top)?;
-    // A build that was running when the server stopped has no runner now (D-246).
-    crate::board::builds::recover(&board.top)?;
-    // Tasks stored before D-134 in Backlog under an active feature move now.
-    tasks::plan_active(&board.top)?;
-    // Ask each agent which models it offers, so the list is ready when asked.
-    std::thread::spawn(refresh_all);
-    crate::review_schedules::watch(board.top.clone());
     // A migration's folder is held too, so a shell can't move it from under the board.
     let _migration = match migrate::load(&board.top) {
         Some(_) if !board.held.lock().unwrap().contains_key(&board.top) => {
@@ -944,6 +954,18 @@ pub fn serve(top: PathBuf, port: u16) -> Out {
         }
         _ => None,
     };
+    // Once every project's tasks are in the root's store, the task server
+    // applies what its inbox holds and takes over (D-77).
+    tasks::start(&board.top)?;
+    // A build that was running when the server stopped has no runner now (D-246).
+    crate::board::builds::recover(&board.top)?;
+    // Tasks stored before D-134 in Backlog under an active feature move now.
+    tasks::plan_active(&board.top)?;
+    crate::board::restart::resume_conversations(&board.top, why.as_deref())?;
+    crate::board::run_usage::watch_questions(board.top.clone());
+    // Ask each agent which models it offers, so the list is ready when asked.
+    std::thread::spawn(refresh_all);
+    crate::review_schedules::watch(board.top.clone());
     println!("Solace listening on http://{}", server.server_addr());
     if board.explicit() {
         println!("Solace root {}: {} projects", board.top.display(), board.projects()?.len());
@@ -976,212 +998,9 @@ pub fn serve(top: PathBuf, port: u16) -> Out {
             }
         }
     });
-    for mut req in server.incoming_requests() {
+    for req in server.incoming_requests() {
         let board = board.clone();
-        std::thread::spawn(move || {
-            let full = req.url().to_string();
-            let path = full.split('?').next().unwrap_or("");
-            // Only the server's own localhost address may ask (D-80): a page on
-            // another site, or a rebound name, is refused before any route.
-            if !own_address(&req, board.port) {
-                return respond(req, 403, error_json(&Failure("E7016 request is not from this server's own address".into(), 1)));
-            }
-            // The app's watchdog asks this: a task server busy with a slow
-            // operation answers `503`, one that has stopped answers `500`.
-            if req.method().as_str() == "GET" && path == "/health" {
-                use crate::tasks::server::Answering;
-                let answer = crate::tasks::server::responding(&board.top, Duration::from_millis(800));
-                return match answer {
-                    Answering::Yes => respond(req, 200, json!({"ok": true})),
-                    Answering::Busy => respond(req, 503, json!({"ok": false, "busy": true})),
-                    Answering::No => respond(req, 500, json!({"ok": false})),
-                };
-            }
-            if req.method().as_str() != "GET" && !path.starts_with("/migration") && board.step.lock().unwrap().is_some() {
-                return respond_json(req, err("E7003", "a migration step is running"));
-            }
-            // Milestones, features (D-87), the vision (D-91), personas (D-216) and
-            // strategy runs (D-93) are the root's: never under `/p/{dir}`.
-            let strategy: Vec<&str> = path.trim_matches('/').split('/').collect();
-            if let Some(found) = lookup_route(&board.top, req.method().as_str(), path) {
-                return match found {
-                    Ok(v) => respond(req, 200, v),
-                    Err((status, e)) => respond(req, status, error_json(&e)),
-                };
-            }
-            // Every project's build recipe, in build order (D-131).
-            if let ("GET", ["build", "plan"]) = (req.method().as_str(), strategy.as_slice()) {
-                return match recipe::plan_json(&board.top) {
-                    Ok(v) => respond(req, 200, v),
-                    Err(e) => respond(req, 409, error_json(&e)),
-                };
-            }
-            // The release output folder and its read-only option (D-247).
-            if let ("GET", ["build", "settings"]) = (req.method().as_str(), strategy.as_slice()) {
-                return respond(req, 200, crate::releases::json_settings(&board.top));
-            }
-            // Every manifest's version, the next version and whether they agree (D-251).
-            if let ("GET", ["build", "versions"]) = (req.method().as_str(), strategy.as_slice()) {
-                return respond_json(req, crate::versions::json(&board.top));
-            }
-            if let ("PUT", ["build", "settings"]) = (req.method().as_str(), strategy.as_slice()) {
-                let result = match read_body(&mut req, BODY_LIMIT) {
-                    Some(bytes) => body_json(&bytes).and_then(|v| crate::releases::save_settings(&board.top, &v)),
-                    None => err("E7001", "request body too large"),
-                };
-                return respond_json(req, result);
-            }
-            // Builds (D-246): start, cancel, read a build and read a step's log.
-            if strategy.first() == Some(&"builds") {
-                return build_route(req, &board.top, &strategy);
-            }
-            if let ("GET", ["releases", version, rest @ ..]) = (req.method().as_str(), strategy.as_slice())
-                && !rest.is_empty()
-            {
-                return release_artifact(req, &board.top, version, &view::percent_decode(&rest.join("/")));
-            }
-            let runs = strategy.len() >= 2 && strategy[..2] == ["strategy", "runs"];
-            let design_runs = strategy.len() >= 2 && strategy[..2] == ["design", "runs"];
-            if matches!(strategy[0], "milestones" | "features" | "personas")
-                || strategy == ["vision"]
-                || strategy == ["decisions"]
-                || runs
-                || design_runs
-            {
-                let result = match read_body(&mut req, BODY_LIMIT) {
-                    Some(bytes) => body_json(&bytes).map_err(|e| (409, e)).and_then(|v| match strategy[0] {
-                        "vision" => tasks::vision_api(&board.top, req.method().as_str(), v),
-                        "decisions" => tasks::strategy::decisions_api(&board.top, req.method().as_str(), v),
-                        "personas" => tasks::personas_api(&board.top, req.method().as_str(), &strategy[1..], v),
-                        "design" => {
-                            let started = req.method().as_str() == "POST" && strategy.len() == 2;
-                            tasks::strategy::design_runs_api(&board.top, req.method().as_str(), &strategy[2..], v).inspect(|run| {
-                                // A new run's agent starts now.
-                                if started {
-                                    crate::board::strategy::start_design(board.top.clone(), run["id"].as_str().unwrap_or("").to_string());
-                                }
-                            })
-                        }
-                        "strategy" => {
-                            let started = req.method().as_str() == "POST" && strategy.len() == 2;
-                            tasks::strategy_runs_api(&board.top, req.method().as_str(), &strategy[2..], v).inspect(|run| {
-                                // A new run's agent starts now.
-                                if started {
-                                    crate::board::strategy::start_strategy(board.top.clone(), run["id"].as_str().unwrap_or("").to_string());
-                                }
-                            })
-                        }
-                        _ => tasks::strategy_api(&board.top, req.method().as_str(), &strategy, v),
-                    }),
-                    None => err("E7001", "request body too large").map_err(|e| (409, e)),
-                };
-                return match result {
-                    Ok(v) => respond(req, 200, v),
-                    Err((status, e)) => respond(req, status, error_json(&e)),
-                };
-            }
-            let routed = board.route(&full);
-            let (root, url) = match routed {
-                Err(e) => return respond_json(req, Err(e)),
-                Ok(Some((root, url))) => (Some(root), url),
-                Ok(None) => (None, full.clone()),
-            };
-            if url.split('?').next() == Some("/events") {
-                let header = req.headers().iter().find(|h| h.field.equiv("Last-Event-ID")).map(|h| h.value.as_str().to_string());
-                let last = events_position(&full, header.as_deref());
-                let reader = crate::board::server::Events::new(board.clone(), root.clone(), last.as_deref());
-                crate::board::server::respond_events(req, reader);
-                return;
-            }
-            // A link's address, `/task/{id}` (D-98), `/feature/{id}`, `/milestone/{id}`
-            // (D-122) or `/design/{id}` (D-234), is the shell's to resolve.
-            let page = url.split('?').next().unwrap_or("");
-            let record_link = ["/task/", "/feature/", "/milestone/", "/design/"].iter().any(|p| page.strip_prefix(p).is_some_and(valid_id));
-            // The guide is the shell's Knowledgebase page (D-140): its old address sends the browser there.
-            if req.method().as_str() == "GET" && page == "/guide" {
-                let _ = req.respond(
-                    tiny_http::Response::empty(301).with_header(tiny_http::Header::from_bytes("Location", "/knowledgebase").unwrap()),
-                );
-                return;
-            }
-            if req.method().as_str() == "GET"
-                && (record_link
-                    || matches!(
-                        page,
-                        "/" | "/workspace"
-                            | "/migrate"
-                            | "/contracts"
-                            | "/system-review"
-                            | "/strategy"
-                            | "/delivery"
-                            | "/design"
-                            | "/settings"
-                            | "/knowledgebase"
-                            | "/app.js"
-                            | "/fonts/sans-400.woff2"
-                            | "/fonts/sans-700.woff2"
-                            | "/fonts/mono-400.woff2"
-                    ))
-            {
-                let (data, kind) = match page {
-                    _ if record_link => (INDEX_HTML, "text/html"),
-                    "/" | "/workspace" | "/migrate" | "/contracts" | "/system-review" | "/strategy" | "/delivery" | "/design"
-                    | "/settings" | "/knowledgebase" => (INDEX_HTML, "text/html"),
-                    "/fonts/sans-400.woff2" => (SANS_400, "font/woff2"),
-                    "/fonts/sans-700.woff2" => (SANS_700, "font/woff2"),
-                    "/fonts/mono-400.woff2" => (MONO_400, "font/woff2"),
-                    _ => (APP_JS, "text/javascript"),
-                };
-                let _ = req.respond(
-                    tiny_http::Response::from_data(data).with_header(tiny_http::Header::from_bytes("Content-Type", kind).unwrap()),
-                );
-                return;
-            }
-            let Some(root) = root else {
-                let result = match read_body(&mut req, BODY_LIMIT) {
-                    Some(bytes) => body_json(&bytes).and_then(|v| board.projects_api(req.method().as_str(), &url, &v)),
-                    None => err("E7001", "request body too large"),
-                };
-                return respond_json(req, result);
-            };
-            let parts: Vec<String> = url.split('?').next().unwrap_or("").trim_matches('/').split('/').map(String::from).collect();
-            let file = match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-                ["tasks", tid, "files", rest @ ..] => Some((tid.to_string(), rest.join("/"))),
-                _ => None,
-            };
-            if let (Some((tid, name)), "GET") = (&file, req.method().as_str()) {
-                if let Ok(data) = image_path(&root, tid, name).and_then(|p| Ok(fs::read(p)?)) {
-                    let kind = image_type(name).unwrap();
-                    let _ = req.respond(
-                        tiny_http::Response::from_data(data).with_header(tiny_http::Header::from_bytes("Content-Type", kind).unwrap()),
-                    );
-                } else {
-                    let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404));
-                }
-                return;
-            }
-            let upload_to = file.filter(|(_, name)| name.is_empty() && req.method().as_str() == "POST").map(|(tid, _)| tid);
-            let limit = if upload_to.is_some() { IMAGE_LIMIT } else { BODY_LIMIT };
-            let result = match (read_body(&mut req, limit), upload_to) {
-                (None, upload_to) => err("E7001", if upload_to.is_some() { "image over 5 MB" } else { "request body too large" }),
-                (Some(bytes), Some(tid)) => upload(&root, &tid, &bytes),
-                (Some(bytes), None) => body_json(&bytes).and_then(|v| api(&root, req.method().as_str(), &url, v)),
-            };
-            match result {
-                Ok(v) => respond(req, 200, v),
-                Err(e) => {
-                    let mut v = error_json(&e);
-                    // A refused action says which actions the task allows now.
-                    if v["code"] == "E7001" && url.ends_with("/actions") {
-                        let id = url.split('/').nth(2).unwrap_or("");
-                        if let (Ok(t), Ok(w)) = (task(&root, id), flow(&root)) {
-                            v["allowed"] = json!(allowed(&w, &t));
-                        }
-                    }
-                    respond(req, 409, v)
-                }
-            }
-        });
+        std::thread::spawn(move || answer(req, &board));
     }
     Ok(String::new())
 }
@@ -1196,6 +1015,8 @@ fn root_route(path: &str, explicit: bool) -> bool {
         || path == "/roles"
         || path == "/agent-settings"
         || path == "/role-models"
+        || path == "/plan-usage"
+        || path == "/usage-summary"
         || path == "/skills"
         || path.starts_with("/skills/")
         || path == "/designs"
@@ -1248,7 +1069,7 @@ pub(crate) fn respond_events(req: tiny_http::Request, mut reader: impl std::io::
                 break;
             }
             Err(_) => {
-                eprintln!("events stream panicked");
+                crate::error_log::error("board::server.respond_events", "events stream panicked", None);
                 break;
             }
         }
@@ -1298,7 +1119,7 @@ fn log_event_error(reason: &str) {
     static LAST: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
     let mut last = LAST.lock().unwrap();
     if note_event_error(&mut last, reason, std::time::Instant::now(), Duration::from_secs(60)) {
-        eprintln!("events stream ended: {reason}");
+        crate::error_log::error("board::server.log_event_error", "events stream ended", Some(&reason));
     }
 }
 
@@ -1320,7 +1141,9 @@ fn build_route(mut req: tiny_http::Request, top: &Path, parts: &[&str]) {
             },
             None => return respond(req, 409, error_json(&Failure("E7001 request body too large".into(), 1))),
         };
-        return respond_json(req, crate::board::builds::file_task(top, id, n, &body));
+        let filed = crate::board::builds::file_task(top, id, n, &body);
+        usage::acted(top, usage::action("POST", &parts.join("/"), &body), filed.as_ref().err());
+        return respond_json(req, filed);
     }
     if let ["builds", id, "steps", n, "log"] = parts {
         if method != "GET" {
@@ -1353,6 +1176,7 @@ fn build_route(mut req: tiny_http::Request, top: &Path, parts: &[&str]) {
         ("POST", ["builds", id, "cancel"]) => crate::board::builds::cancel(top, id),
         _ => super::err("E7001", "unknown build request"),
     };
+    usage::acted(top, usage::action(&method, &parts.join("/"), &body), result.as_ref().err());
     respond_json(req, result)
 }
 
@@ -1433,4 +1257,311 @@ fn lookup_route(top: &std::path::Path, method: &str, path: &str) -> Option<Resul
         ("GET", ["designs", "find", id]) => Some(crate::design::find(top, id)),
         _ => None,
     }
+}
+
+/// What the desktop app tells a server it started (D-266): to stop, and why,
+/// or an error the app met. A stop is logged before the server ends.
+fn app_request(mut req: tiny_http::Request, board: &Board, path: &str) {
+    let body = read_body(&mut req, BODY_LIMIT).and_then(|b| body_json(&b).ok()).unwrap_or_default();
+    match path {
+        "/app/stop" => {
+            // The answer comes first, so the app's wait isn't spent listing open runs.
+            respond(req, 200, json!({"ok": true}));
+            let reason = body["reason"].as_str().unwrap_or(crate::board::stops::ASKED);
+            crate::board::stops::log_stop(&board.top, reason, board.started);
+            crate::error_log::flush();
+            std::process::exit(0);
+        }
+        "/app/error" => {
+            crate::board::stops::app_error(body["message"].as_str().unwrap_or(""));
+            respond(req, 200, json!({"ok": true}));
+        }
+        _ => respond(req, 404, error_json(&Failure("E7001 unknown route".into(), 1))),
+    }
+}
+
+/// Logs this server's start and how the server before it ended, once every
+/// project is free for it: a second server is refused before it logs
+/// anything, so it is never taken for the one before. Returns why the
+/// previous server stopped, when known.
+fn record_start(board: &Board, start_id: Option<String>, handoff: &Value) -> Result<Option<String>, Failure> {
+    for (dir, root) in &board.projects()? {
+        drop(board.lock_project(dir, root)?);
+    }
+    let own = crate::error_log::server_started(&board.top, start_id);
+    let why = crate::board::stops::previous_end(&board.top, &own, handoff);
+    crate::board::stops::handed_errors(handoff);
+    crate::board::stops::keep_recording_alive(board.top.clone(), own);
+    Ok(why)
+}
+
+/// Answers one request to the board.
+fn answer(mut req: tiny_http::Request, board: &std::sync::Arc<Board>) {
+    let full = req.url().to_string();
+    let path = full.split('?').next().unwrap_or("");
+    // Only the server's own localhost address may ask (D-80): a page on
+    // another site, or a rebound name, is refused before any route.
+    if !own_address(&req, board.port) {
+        return respond(req, 403, error_json(&Failure("E7016 request is not from this server's own address".into(), 1)));
+    }
+    // The app's watchdog asks this: a task server busy with a slow
+    // operation answers `503`, one that has stopped answers `500`.
+    if req.method().as_str() == "GET" && path == "/health" {
+        use crate::tasks::server::Answering;
+        let answer = crate::tasks::server::responding(&board.top, Duration::from_millis(800));
+        return match answer {
+            Answering::Yes => respond(req, 200, json!({"ok": true})),
+            Answering::Busy => respond(req, 503, json!({"ok": false, "busy": true})),
+            Answering::No => respond(req, 500, json!({"ok": false})),
+        };
+    }
+    if req.method().as_str() == "POST" && path.starts_with("/app/") {
+        return app_request(req, board, path);
+    }
+    if req.method().as_str() == "POST" && path == "/page-errors" {
+        return page_error(req);
+    }
+    if req.method().as_str() == "POST" && path == "/pages/shown" {
+        return page_shown(req, board);
+    }
+    if req.method().as_str() != "GET" && !path.starts_with("/migration") && board.step.lock().unwrap().is_some() {
+        return respond_json(req, err("E7003", "a migration step is running"));
+    }
+    // Milestones, features (D-87), the vision (D-91), personas (D-216) and
+    // strategy runs (D-93) are the root's: never under `/p/{dir}`.
+    let strategy: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if let Some(found) = lookup_route(&board.top, req.method().as_str(), path) {
+        return match found {
+            Ok(v) => respond(req, 200, v),
+            Err((status, e)) => respond(req, status, error_json(&e)),
+        };
+    }
+    // Every project's build recipe, in build order (D-131).
+    if let ("GET", ["build", "plan"]) = (req.method().as_str(), strategy.as_slice()) {
+        return match recipe::plan_json(&board.top) {
+            Ok(v) => respond(req, 200, v),
+            Err(e) => respond(req, 409, error_json(&e)),
+        };
+    }
+    // The release output folder and its read-only option (D-247).
+    if let ("GET", ["build", "settings"]) = (req.method().as_str(), strategy.as_slice()) {
+        return respond(req, 200, crate::releases::json_settings(&board.top));
+    }
+    // Every manifest's version, the next version and whether they agree (D-251).
+    if let ("GET", ["build", "versions"]) = (req.method().as_str(), strategy.as_slice()) {
+        return respond_json(req, crate::versions::json(&board.top));
+    }
+    if let ("PUT", ["build", "settings"]) = (req.method().as_str(), strategy.as_slice()) {
+        let result = match read_body(&mut req, BODY_LIMIT) {
+            Some(bytes) => body_json(&bytes).and_then(|v| crate::releases::save_settings(&board.top, &v)),
+            None => err("E7001", "request body too large"),
+        };
+        usage::acted(&board.top, usage::action("PUT", path, &Value::Null), result.as_ref().err());
+        return respond_json(req, result);
+    }
+    // Builds (D-246): start, cancel, read a build and read a step's log.
+    if strategy.first() == Some(&"builds") {
+        return build_route(req, &board.top, &strategy);
+    }
+    if let ("GET", ["releases", version, rest @ ..]) = (req.method().as_str(), strategy.as_slice())
+        && !rest.is_empty()
+    {
+        return release_artifact(req, &board.top, version, &view::percent_decode(&rest.join("/")));
+    }
+    let runs = strategy.len() >= 2 && strategy[..2] == ["strategy", "runs"];
+    let design_runs = strategy.len() >= 2 && strategy[..2] == ["design", "runs"];
+    if matches!(strategy[0], "milestones" | "features" | "personas")
+        || strategy == ["vision"]
+        || strategy == ["decisions"]
+        || runs
+        || design_runs
+    {
+        let result = match read_body(&mut req, BODY_LIMIT) {
+            Some(bytes) => body_json(&bytes).map_err(|e| (409, e)).and_then(|v| match strategy[0] {
+                "vision" => tasks::vision_api(&board.top, req.method().as_str(), v),
+                "decisions" => tasks::strategy::decisions_api(&board.top, req.method().as_str(), v),
+                "personas" => tasks::personas_api(&board.top, req.method().as_str(), &strategy[1..], v),
+                "design" => {
+                    let started = req.method().as_str() == "POST" && strategy.len() == 2;
+                    tasks::strategy::design_runs_api(&board.top, req.method().as_str(), &strategy[2..], v).inspect(|run| {
+                        // A new run's agent starts now.
+                        if started {
+                            crate::board::strategy::start_design(board.top.clone(), run["id"].as_str().unwrap_or("").to_string());
+                        }
+                    })
+                }
+                "strategy" => {
+                    let started = req.method().as_str() == "POST" && strategy.len() == 2;
+                    tasks::strategy_runs_api(&board.top, req.method().as_str(), &strategy[2..], v).inspect(|run| {
+                        // A new run's agent starts now.
+                        if started {
+                            crate::board::strategy::start_strategy(board.top.clone(), run["id"].as_str().unwrap_or("").to_string());
+                        }
+                    })
+                }
+                _ => tasks::strategy_api(&board.top, req.method().as_str(), &strategy, v),
+            }),
+            None => err("E7001", "request body too large").map_err(|e| (409, e)),
+        };
+        let action = usage::action(req.method().as_str(), path, &Value::Null);
+        usage::acted(&board.top, action, result.as_ref().err().map(|(_, e)| e));
+        return match result {
+            Ok(v) => respond(req, 200, v),
+            Err((status, e)) => respond(req, status, error_json(&e)),
+        };
+    }
+    let routed = board.route(&full);
+    let (root, url) = match routed {
+        Err(e) => return respond_json(req, Err(e)),
+        Ok(Some((root, url))) => (Some(root), url),
+        Ok(None) => (None, full.clone()),
+    };
+    if url.split('?').next() == Some("/events") {
+        let header = req.headers().iter().find(|h| h.field.equiv("Last-Event-ID")).map(|h| h.value.as_str().to_string());
+        let last = events_position(&full, header.as_deref());
+        let reader = crate::board::server::Events::new(board.clone(), root.clone(), last.as_deref());
+        crate::board::server::respond_events(req, reader);
+        return;
+    }
+    // A link's address, `/task/{id}` (D-98), `/feature/{id}`, `/milestone/{id}`
+    // (D-122) or `/design/{id}` (D-234), is the shell's to resolve.
+    let page = url.split('?').next().unwrap_or("");
+    let record_link = ["/task/", "/feature/", "/milestone/", "/design/"].iter().any(|p| page.strip_prefix(p).is_some_and(valid_id));
+    // The guide is the shell's Knowledgebase page (D-140): its old address sends the browser there.
+    if req.method().as_str() == "GET" && page == "/guide" {
+        let _ =
+            req.respond(tiny_http::Response::empty(301).with_header(tiny_http::Header::from_bytes("Location", "/knowledgebase").unwrap()));
+        return;
+    }
+    if req.method().as_str() == "GET"
+        && (record_link
+            || matches!(
+                page,
+                "/" | "/workspace"
+                    | "/migrate"
+                    | "/contracts"
+                    | "/system-review"
+                    | "/strategy"
+                    | "/delivery"
+                    | "/design"
+                    | "/settings"
+                    | "/knowledgebase"
+                    | "/app.js"
+                    | "/fonts/sans-400.woff2"
+                    | "/fonts/sans-700.woff2"
+                    | "/fonts/mono-400.woff2"
+            ))
+    {
+        let (data, kind) = match page {
+            _ if record_link => (INDEX_HTML, "text/html"),
+            "/" | "/workspace" | "/migrate" | "/contracts" | "/system-review" | "/strategy" | "/delivery" | "/design" | "/settings"
+            | "/knowledgebase" => (INDEX_HTML, "text/html"),
+            "/fonts/sans-400.woff2" => (SANS_400, "font/woff2"),
+            "/fonts/sans-700.woff2" => (SANS_700, "font/woff2"),
+            "/fonts/mono-400.woff2" => (MONO_400, "font/woff2"),
+            _ => (APP_JS, "text/javascript"),
+        };
+        let _ = req.respond(tiny_http::Response::from_data(data).with_header(tiny_http::Header::from_bytes("Content-Type", kind).unwrap()));
+        return;
+    }
+    let Some(root) = root else {
+        let result = match read_body(&mut req, BODY_LIMIT) {
+            Some(bytes) => body_json(&bytes).and_then(|v| board.projects_api(req.method().as_str(), &url, &v)),
+            None => err("E7001", "request body too large"),
+        };
+        usage::acted(&board.top, usage::action(req.method().as_str(), &url, &Value::Null), result.as_ref().err());
+        return respond_json(req, result);
+    };
+    let parts: Vec<String> = url.split('?').next().unwrap_or("").trim_matches('/').split('/').map(String::from).collect();
+    let file = match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["tasks", tid, "files", rest @ ..] => Some((tid.to_string(), rest.join("/"))),
+        _ => None,
+    };
+    if let (Some((tid, name)), "GET") = (&file, req.method().as_str()) {
+        if let Ok(data) = image_path(&root, tid, name).and_then(|p| Ok(fs::read(p)?)) {
+            let kind = image_type(name).unwrap();
+            let _ =
+                req.respond(tiny_http::Response::from_data(data).with_header(tiny_http::Header::from_bytes("Content-Type", kind).unwrap()));
+        } else {
+            let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404));
+        }
+        return;
+    }
+    let upload_to = file.filter(|(_, name)| name.is_empty() && req.method().as_str() == "POST").map(|(tid, _)| tid);
+    let limit = if upload_to.is_some() { IMAGE_LIMIT } else { BODY_LIMIT };
+    let result = match (read_body(&mut req, limit), upload_to) {
+        (None, upload_to) => err("E7001", if upload_to.is_some() { "image over 5 MB" } else { "request body too large" }),
+        (Some(bytes), Some(tid)) => upload(&root, &tid, &bytes),
+        (Some(bytes), None) => body_json(&bytes).and_then(|v| {
+            let action = usage::action(req.method().as_str(), &url, &v);
+            let result = api(&root, req.method().as_str(), &url, v);
+            usage::acted(&board.top, action, result.as_ref().err());
+            result
+        }),
+    };
+    match result {
+        Ok(v) => respond(req, 200, v),
+        Err(e) => {
+            let mut v = error_json(&e);
+            // A refused action says which actions the task allows now.
+            if v["code"] == "E7001" && url.ends_with("/actions") {
+                let id = url.split('/').nth(2).unwrap_or("");
+                if let (Ok(t), Ok(w)) = (task(&root, id), flow(&root)) {
+                    v["allowed"] = json!(allowed(&w, &t));
+                }
+            }
+            respond(req, 409, v)
+        }
+    }
+}
+
+/// An error a page met, sent by the shell: logged unless too many came lately.
+fn page_error(mut req: tiny_http::Request) {
+    let body = read_body(&mut req, BODY_LIMIT).and_then(|b| body_json(&b).ok()).unwrap_or_default();
+    let taken = crate::board::page_errors::record(&body);
+    respond(req, if taken { 200 } else { 429 }, json!({"ok": taken}));
+}
+
+/// Logs an error reply to a page (D-266): a refusal whose message starts with
+/// its own code as refused, any other as an error. A reply without a code,
+/// such as a success, isn't logged.
+fn log_reply(req: &tiny_http::Request, status: u16, value: &Value) {
+    use crate::error_log::{Entry, Severity};
+    let Some(code) = value["code"].as_str() else { return };
+    let message = value["message"].as_str().unwrap_or("");
+    let severity = if status < 500 && message.starts_with(code) { Severity::Refused } else { Severity::Error };
+    let path = req.url().split('?').next().unwrap_or("");
+    let entry = Entry {
+        function: "board::server.respond",
+        message: "a page's request was answered with an error".into(),
+        code: Some(code.to_string()),
+        cause: Some(message.to_string()),
+        action: Some(format!("{} {path}", req.method())),
+        run: named_run(path),
+        ..Entry::default()
+    };
+    crate::error_log::log(severity, entry);
+}
+
+/// The task and run a request's path names, as in `/tasks/{id}` or `/strategy/runs/{id}`.
+fn named_run(path: &str) -> Option<crate::error_log::RunFacts> {
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let after = |word: &str| parts.iter().position(|p| *p == word).and_then(|i| parts.get(i + 1)).map(|s| s.to_string());
+    let (task, run) = (after("tasks"), after("runs"));
+    (task.is_some() || run.is_some()).then(|| crate::error_log::RunFacts { task, run: run.unwrap_or_default(), ..Default::default() })
+}
+
+/// The most pages counted as shown in a minute, far more than a person opens.
+const PAGES_PER_MINUTE: usize = 120;
+
+/// A page the human showed, sent by the shell and counted as use.
+fn page_shown(mut req: tiny_http::Request, board: &Board) {
+    static TAKEN: std::sync::Mutex<Vec<std::time::Instant>> = std::sync::Mutex::new(Vec::new());
+    let body = read_body(&mut req, BODY_LIMIT).and_then(|b| body_json(&b).ok()).unwrap_or_default();
+    let now = std::time::Instant::now();
+    if !crate::board::page_errors::take(&mut TAKEN.lock().unwrap_or_else(|e| e.into_inner()), now, PAGES_PER_MINUTE) {
+        return respond(req, 429, json!({"ok": false}));
+    }
+    let known = usage::page_shown(&board.top, body["page"].as_str().unwrap_or(""));
+    respond(req, if known { 200 } else { 400 }, json!({"ok": known}));
 }

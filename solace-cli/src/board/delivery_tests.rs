@@ -123,3 +123,16 @@ fn a_design_note_carries_its_elements_types_and_parents_once() {
     let seen = serde_json::json!({"notes_seen":[crate::board::briefs::note_fingerprint(&note)]});
     assert!(super::take_pending(&seen, &[note], Some("r1")).is_none(), "a delivered note is not delivered again");
 }
+
+/// A message no task server took is logged with its task and run.
+#[test]
+fn an_undelivered_message_is_logged_with_its_task_and_run() {
+    let root = crate::testing::Scratch::new();
+    let errors = crate::error_log::with_log(&root.join("error-log"), || {
+        let m = serde_json::json!({"kind": "delivery", "target": "task", "task": "t1", "run": "r1"});
+        assert!(!crate::board::delivery::send_delivery(&root, m).unwrap());
+        crate::error_log::logged(crate::error_log::Severity::Error)
+    });
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!((&errors[0]["task"], &errors[0]["run"]), (&serde_json::json!("t1"), &serde_json::json!("r1")));
+}

@@ -255,6 +255,10 @@ pub type Model {
     task: Option(Task),
     /// Counts the tasks opened, so a reply for one shown before is dropped.
     generation: Int,
+    /// Whether the task the attributes name is still to be asked for: they
+    /// change one at a time, so until all have, `id` and `base` may belong to
+    /// different tasks and nothing is asked of the task's project.
+    opening: Bool,
     /// While another task loads, the parts of it that have arrived: the task
     /// shown before stays until both are in, then they swap at once, so
     /// switching tasks doesn't blank the details. None when nothing loads.
@@ -328,6 +332,8 @@ pub type Msg {
   HostedChanged(Bool)
   StrategyChanged(Bool)
   BarChanged(Bool)
+  /// The attributes changed together have all arrived.
+  AttributesArrived
   /// One `/events` message, from the host or from this element's stream.
   Live(String)
   /// Numbered `/events` messages from the host, oldest first; the ones past
@@ -485,6 +491,7 @@ pub fn init(_flags: Nil) -> #(Model, Effect(Msg)) {
       bar: False,
       task: None,
       generation: 0,
+      opening: False,
       staged: None,
       workflow: Workflow([], dict.new()),
       projects: [],
@@ -600,11 +607,16 @@ fn open(model: Model) -> #(Model, Effect(Msg)) {
         confirming: "",
       )
   }
-  #(model, fetch(model))
+  let opening = model.connected && model.id != ""
+  #(Model(..model, opening: opening), case opening {
+    True ->
+      effect.from(fn(send) { after_update(fn() { send(AttributesArrived) }) })
+    False -> effect.none()
+  })
 }
 
 fn listen(model: Model) -> Effect(Msg) {
-  case model.hosted {
+  case model.hosted || model.opening {
     True -> effect.none()
     False ->
       effect.from(fn(send) {
@@ -1911,7 +1923,8 @@ pub const editor_styles =
 "
 
 /// A strategy run's proposal (D-93, Spec 15 §6): a record to create (`id`
-/// "") or change, or the vision's new text (`fields` holds `text`). `fields`
+/// "") or change, or the vision's new text (`fields` holds `text`). A
+/// decision's `id` is its number, `D-<n>`. `fields`
 /// are the request's, each value as text, the title first; `base` is the
 /// vision's revision when proposed; `reopens` are the `complete` or
 /// `canceled` records, as (kind, id), that Approve also sets `planned`;
@@ -1993,7 +2006,8 @@ fn field_order(a: #(String, String), b: #(String, String)) -> order.Order {
 }
 
 /// A strategy run's proposal in human terms: what it creates or changes. An
-/// edit's heading links the record, titled by `name`; a create shows the
+/// edit's heading links the record, titled by `name`, or names a decision by
+/// its number, as it has no page; a create shows the
 /// proposed title. An edit shows only the fields that change: a short one as
 /// `old → new`, each
 /// record id a link titled by `name`, and the body as a line diff with one
@@ -2026,6 +2040,7 @@ pub fn proposal_view(
         Error(_) -> h.text("")
       },
     ]
+    "decision", id -> [h.text("Change decision " <> id)]
     kind, id -> [
       h.text("Change " <> kind <> " "),
       record_link(kind, id, name),
@@ -2198,13 +2213,13 @@ pub fn stale(model: Model, text: String) -> Bool {
 /// a page load.
 fn refresh(model: Model) -> Effect(Msg) {
   case model.task {
-    Some(t) ->
+    Some(t) if !model.opening ->
       effect.batch([
         get(model.base, "/tasks/" <> t.id, Refetched(model.generation, _)),
         get("", "/models", ModelsRefreshed),
         get("", "/role-models", RoleModelsLoaded),
       ])
-    None -> effect.none()
+    _ -> effect.none()
   }
 }
 
@@ -2214,8 +2229,9 @@ pub fn reference(id: String) -> String {
   "task:" <> id
 }
 
+/// Puts `text` on the clipboard; `done` hears whether it took it.
 @external(javascript, "./task_api.mjs", "copy_text")
-fn copy_text(text: String, done: fn(Bool) -> Nil) -> Nil
+pub fn copy_text(text: String, done: fn(Bool) -> Nil) -> Nil
 
 /// How long Copy ID says Copied, or Copy failed.
 const copied_ms = 2000
@@ -2690,7 +2706,7 @@ pub fn copy_said(ok: Bool) -> String {
   }
 }
 
-/// Calls `then` once Copy ID's moment of saying Copied has passed.
+/// Calls `then` once a copy button's moment of saying Copied has passed.
 pub fn after_copied(then: fn() -> Nil) -> Nil {
   after(copied_ms, then)
 }
@@ -2804,7 +2820,11 @@ fn show(model: Model, task: Task) -> #(Model, Effect(Msg)) {
 
 /// Asks again for the task being loaded; its reply fills the staged slot.
 fn reload(model: Model) -> Effect(Msg) {
-  get(model.base, "/tasks/" <> model.id, TaskLoaded(model.generation, _))
+  case model.opening {
+    True -> effect.none()
+    False ->
+      get(model.base, "/tasks/" <> model.id, TaskLoaded(model.generation, _))
+  }
 }
 
 /// The **Needed by** list once task `d` is as an event has it: in it while
@@ -3515,7 +3535,7 @@ fn connection_events(model: Model, msg: Msg) -> Option(#(Model, Effect(Msg))) {
     // Added again (or for the first time): the task is asked for afresh, and a
     // followed run's transcript refreshes in one chain.
     Connected -> {
-      let model = Model(..model, connected: True)
+      let model = Model(..model, connected: True, opening: False)
       Some(#(
         model,
         effect.batch([
@@ -3549,6 +3569,7 @@ fn connection_events(model: Model, msg: Msg) -> Option(#(Model, Effect(Msg))) {
         Model(
           ..unstage(stop(model)),
           connected: False,
+          opening: False,
           noting: False,
           generation: model.generation + 1,
         ),
@@ -3558,6 +3579,11 @@ fn connection_events(model: Model, msg: Msg) -> Option(#(Model, Effect(Msg))) {
     TaskChanged(id) -> Some(open(Model(..model, id: id)))
     BaseChanged(base) if base == model.base -> Some(#(model, effect.none()))
     BaseChanged(base) -> Some(open(Model(..model, base: base)))
+    AttributesArrived if model.opening -> {
+      let model = Model(..model, opening: False)
+      Some(#(model, fetch(model)))
+    }
+    AttributesArrived -> Some(#(model, effect.none()))
     DirChanged(dir) -> Some(#(Model(..model, dir: dir), effect.none()))
     WorkspaceChanged(on) ->
       Some(#(Model(..model, workspace: on), effect.none()))
@@ -4865,3 +4891,7 @@ fn fields_view(
     }),
   )
 }
+
+/// Calls `callback` once the host's running update is over.
+@external(javascript, "./task_api.mjs", "after_update")
+fn after_update(callback: fn() -> Nil) -> Nil

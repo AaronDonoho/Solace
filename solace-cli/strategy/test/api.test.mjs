@@ -1072,7 +1072,7 @@ test('the strategy draft storage stub matches the components copy', async () => 
 // The startup trim sends tasks with only the run fields a row reads, and ended
 // runs without their answered questions. This matches that shape at the
 // investigation's size.
-test('a startup-sized replay catches up well under 50ms', () => {
+function startupFrames(dir) {
   const run = { id: 'r1', kind: 'work', state: 'ended', model: 'm', effort: '', log: '/logs/r1',
     outcome: 'finished', started: 1, ended: 2, used: {}, failed: false };
   const tasks = Array.from({ length: 878 }, (_, i) => ({
@@ -1081,12 +1081,15 @@ test('a startup-sized replay catches up well under 50ms', () => {
   }));
   const plan_run = i => ({ id: 'r' + i, model: 'm', effort: '', state: 'ended', started: i, ended: i + 1,
     outcome: 'planned', context: { kind: 'page', id: '' }, notes: [], questions: [], used: '' });
-  const frames = [
+  return [
     ...Array.from({ length: 13 }, (_, i) =>
-      JSON.stringify({ project: '.', tasks: tasks.slice(i * 68, (i + 1) * 68) })),
+      JSON.stringify({ project: dir(i), tasks: tasks.slice(i * 68, (i + 1) * 68) })),
     JSON.stringify({ strategyRuns: Array.from({ length: 300 }, (_, i) => plan_run(i)) }),
     JSON.stringify({ designRuns: Array.from({ length: 100 }, (_, i) => plan_run(300 + i)) }),
   ];
+}
+test('a startup-sized replay catches up well under 50ms', () => {
+  const frames = startupFrames(() => '.');
   let model, effect;
   [model, effect] = strategy.init(undefined);
   [model, effect] = strategy.update(model, new strategy.ProjectsLoaded(JSON.stringify({
@@ -1104,3 +1107,141 @@ test('a startup-sized replay catches up well under 50ms', () => {
   expect(model.caught_up).toBe(true);
   expect(longest).toBeLessThan(50);
 });
+
+// A browser without a DOM: requests and event streams are recorded, and timers
+// wait until the test fires them.
+function fakeBrowser() {
+  const saved = Object.fromEntries(['fetch', 'EventSource', 'setTimeout'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  const paths = [], sources = [], timers = [];
+  globalThis.fetch = async path => { paths.push(path); return Response.json({}); };
+  globalThis.setTimeout = callback => { timers.push(callback); return 0; };
+  globalThis.EventSource = class {
+    listeners = {};
+    constructor(path) { this.path = path; this.readyState = 1; sources.push(this); }
+    addEventListener(name, f) { this.listeners[name] = f; }
+    close() { this.readyState = 2; }
+  };
+  const restore = () => { for (const [k, d] of Object.entries(saved)) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k]; };
+  const asked = path => paths.filter(p => p === path).length;
+  const runTimers = () => {
+    let count = 0;
+    while (timers.length) { timers.shift()(); count++; }
+    return count;
+  };
+  return { sources, timers, restore, asked, runTimers };
+}
+// One component instance, driven as Lustre drives it.
+function mount() {
+  const noop = () => {};
+  const emitted = [];
+  let model = strategy.new$(new strategy.Tasks()), longest = 0;
+  const dispatch = msg => {
+    let effect;
+    const started = performance.now();
+    [model, effect] = strategy.update(model, msg);
+    longest = Math.max(longest, performance.now() - started);
+    perform(effect, dispatch, name => emitted.push(name), noop, noop, noop, noop, noop);
+  };
+  return { dispatch, emitted, get model() { return model; }, get longest() { return longest; },
+    taskIds: () => Array.from(model.rows).flatMap(([, rows]) => Array.from(rows).map(row => row.id)) };
+}
+const startupProjects = JSON.stringify({ workspace: true, projects: [
+  { dir: '.', label: 'root', name: 'root', base: '' },
+  ...Array.from({ length: 13 }, (_, i) => ({ dir: 'p' + i, label: 'p' + i, name: 'p' + i, base: '/p/p' + i })),
+] });
+const replayTo = source => { for (const data of startupFrames(i => 'p' + i)) source.onmessage({ data }); };
+const waitingRun = JSON.stringify({ strategyRun: { id: 'asking', model: 'm', state: 'waiting', started: 1, notes: [], questions: [] } });
+
+test('one ready event applies the whole startup replay in short turns', () => {
+  const browser = fakeBrowser();
+  try {
+    const page = mount();
+    page.dispatch(new strategy.Connected());
+    page.dispatch(new strategy.ProjectsLoaded(startupProjects));
+    replayTo(browser.sources[0]);
+    // A run that waited before the page opened is no news.
+    browser.sources[0].onmessage({ data: waitingRun });
+    browser.sources[0].listeners.ready();
+    expect(page.model.caught_up).toBe(false);
+    expect(browser.runTimers()).toBeGreaterThan(1);
+    expect(page.model.caught_up).toBe(true);
+    expect(new Set(page.taskIds()).size).toBe(878);
+    expect(Array.from(page.model.runs)).toHaveLength(301);
+    expect(page.emitted).toEqual([]);
+    // Once on connecting, once on catching up.
+    expect(browser.asked('/models')).toBe(2);
+    expect(browser.asked('/role-models')).toBe(2);
+    expect(page.longest).toBeLessThan(50);
+  } finally { browser.restore(); }
+});
+
+test('a project list that loads after the replay releases it in short turns', () => {
+  const browser = fakeBrowser();
+  try {
+    const page = mount();
+    page.dispatch(new strategy.Connected());
+    replayTo(browser.sources[0]);
+    browser.sources[0].listeners.ready();
+    browser.runTimers();
+    expect(page.taskIds()).toEqual([]);
+    page.dispatch(new strategy.ProjectsLoaded(startupProjects));
+    // A change to a task whose snapshot still waits is applied after it.
+    browser.sources[0].onmessage({ data: JSON.stringify({ project: 'p12', removed: 't877' }) });
+    // The list loading again meanwhile neither repeats nor drops a message.
+    page.dispatch(new strategy.ProjectsLoaded(startupProjects));
+    expect(browser.runTimers()).toBeGreaterThan(1);
+    const ids = page.taskIds();
+    expect(ids).toHaveLength(877);
+    expect(ids).not.toContain('t877');
+    expect(browser.asked('/role-models')).toBe(2);
+    expect(page.emitted).toEqual([]);
+    expect(page.longest).toBeLessThan(50);
+  } finally { browser.restore(); }
+});
+
+test('what arrives while the replay is applied is news', () => {
+  const browser = fakeBrowser();
+  try {
+    const page = mount();
+    page.dispatch(new strategy.Connected());
+    page.dispatch(new strategy.ProjectsLoaded(startupProjects));
+    replayTo(browser.sources[0]);
+    browser.sources[0].listeners.ready();
+    browser.sources[0].onmessage({ data: waitingRun });
+    browser.sources[0].onmessage({ data: JSON.stringify({ projects: ['.', 'p0'] }) });
+    browser.runTimers();
+    expect(page.emitted).toEqual(['attention']);
+    expect(Array.from(page.model.runs).at(-1).id).toBe('asking');
+    expect(browser.asked('/projects')).toBe(2);
+    expect(page.taskIds()).toHaveLength(878);
+  } finally { browser.restore(); }
+});
+
+for (const [change, reopen] of [
+  ['the page is removed and added again', page => { page.dispatch(new strategy.Disconnected()); page.dispatch(new strategy.Connected()); }],
+  ['the base changes', page => page.dispatch(new strategy.BaseChanged('/p/web'))],
+]) {
+  test('a turn left from a closed stream does not end the next replay when ' + change, () => {
+    const browser = fakeBrowser();
+    try {
+      const page = mount();
+      page.dispatch(new strategy.Connected());
+      page.dispatch(new strategy.ProjectsLoaded(startupProjects));
+      replayTo(browser.sources[0]);
+      browser.sources[0].listeners.ready();
+      expect(browser.timers).toHaveLength(1);
+      reopen(page);
+      const applied = page.taskIds();
+      replayTo(browser.sources[1]);
+      browser.sources[1].onmessage({ data: waitingRun });
+      expect(browser.runTimers()).toBe(1);
+      expect(page.model.caught_up).toBe(false);
+      expect(page.taskIds()).toEqual(applied);
+      browser.sources[1].listeners.ready();
+      browser.runTimers();
+      expect(page.model.caught_up).toBe(true);
+      expect(page.taskIds()).toHaveLength(878);
+      expect(page.emitted).toEqual([]);
+    } finally { browser.restore(); }
+  });
+}

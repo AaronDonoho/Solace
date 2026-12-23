@@ -1,0 +1,22 @@
+{
+  "archivedTime": null,
+  "body": "## Goal\nA System Review can read how Solace is used on this computer and suggest improvements, each filed as a task in Planning. Error Logs asks what broke. This asks what is used, and where people get stuck.\n\n## Wanted\n- A fifth review kind, named **Usage**. It can be run by hand and scheduled, like the others.\n- It looks at parts that go unused, places people get stuck, runs that fail or are repeated, and patterns in talking to agents.\n- Each finding gives its evidence: the counts, the period and the versions.\n- It says what the record shows and what is a guess. Low use alone doesn't prove that a feature is unwanted.\n- It checks the code or the page before suggesting a change, and doesn't file a problem that already has an open task.\n- With too little recorded to judge, it finishes with no findings and says why.\n\n## Ask the human\nThe findings are about Solace itself, so they help only in Solace's own project. Should other projects offer this kind at all? Assumed: no.\n\n## Risks to handle\n- Findings become tasks, which are shared through git. They hold counts and patterns only, as D-266 point 10 asks of a summary.\n- `sysreview.initial` ticks every kind at first, so this one would be ticked too.\n\n## Where (for the agent)\n- `system_reviews.KINDS`, `system_reviews.brief` and `system_reviews.ERROR_LOGS` show how the Error Logs kind got its own instructions.\n- `log_review.command` is the model for a read-only command over data outside the project.\n- `sysreview.Kind`, `kinds`, `kind_id` and `kind_label` list the kinds on the page.\n\n## Not included\n- Reading summaries that other people sent. Until that is planned, the human reads those themselves.\n- Any change to the page beyond the new kind's name.\n\n## Done when\n- Tests show that a review of this kind can be started and scheduled, and that its findings land in Planning.\n- A test shows that an almost empty record gives no findings and no error.\n- A test shows that names of projects and tasks never reach the reviewing agent through the usage record.\n- By hand: run it on Solace's own project after some days of use, and check that each finding's counts match the record.",
+  "closedTime": 1797979573,
+  "column": "complete",
+  "createdTime": 1797925882,
+  "dependsOn": [
+    "ac18bba9498f77e3"
+  ],
+  "feature": "bf3d7b35b48ffe99",
+  "home": "solace-cli",
+  "id": "25dcc5abaf1da37f",
+  "links": [],
+  "milestone": null,
+  "rank": 507.0,
+  "scope": [
+    ".",
+    "solace-cli",
+    "solace-cli/sysreview"
+  ],
+  "title": "sysreview: Usage review kind"
+}

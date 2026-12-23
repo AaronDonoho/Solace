@@ -68,6 +68,11 @@ mod test_tools;
 mod tools;
 mod system_reviews;
 mod review_schedules;
+mod error_log;
+mod log_review;
+mod usage;
+mod usage_summary;
+mod usage_review;
 use crate::cli::{next_step, operands, path_dependencies};
 pub(crate) use failure::{Failure, Out, fail, usage};
 use crate::store_core::SCHEMA;
@@ -76,7 +81,9 @@ use crate::store_write::DependencyModule;
 use crate::store_write::DependencyKey;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    error_log::record_crashes();
     let (out, code) = cli::main(args);
+    error_log::flush();
     print!("{out}");
     std::process::exit(code);
 }
@@ -137,8 +144,7 @@ fn sha256(bytes: impl AsRef<[u8]>) -> String {
 fn unique_id() -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    sha256(format!("{nanos}/{n}/{}", std::process::id()).as_bytes())[..16].to_string()
+    sha256(format!("{}/{n}/{}", now_nanos(), std::process::id()).as_bytes())[..16].to_string()
 }
 
 /// A new symbol identity: never derived from content, never reused (Spec 1 §2).
@@ -501,4 +507,8 @@ fn fn_args(rest: &str) -> Option<&str> {
 /// The first 32 hex characters of SHA-256.
 pub(crate) fn digest(bytes: &[u8]) -> String {
     sha256(bytes)[..32].to_string()
+}
+
+fn now_nanos() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }

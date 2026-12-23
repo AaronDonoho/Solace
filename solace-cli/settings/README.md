@@ -2,19 +2,21 @@
 
 The Settings page, `<solace-settings>`, at `/settings` in the shell, and the
 store every page reads its settings from. Its tabs are Agents, Appearance,
-Languages and About, in that order.
+Languages, Notifications, Usage and About, in that order.
 
 ## Tabs
 
 Agents holds Agent behavior, Role models, Models and Skills. Appearance holds
 the Dark mode switch under a Theme heading. Languages holds the enabled
-programming languages and their switches. About holds the software version and
-the license.
+programming languages and their switches. Notifications holds a switch for each
+sound. Usage holds the usage summary. About holds the software version and the
+license.
 
 `/settings` shows Agents; `/settings?tab=appearance`,
-`/settings?tab=languages` and `/settings?tab=about` name the others. An unknown
-tab shows Agents. A tab change adds a history entry, so Back and Forward restore
-it. A refused change stays below the tabs and shows whichever tab is open.
+`/settings?tab=languages`, `/settings?tab=notifications`, `/settings?tab=usage`
+and `/settings?tab=about` name the others. An unknown tab shows Agents. A tab
+change adds a history entry, so Back and Forward restore it. A refused change
+stays below the tabs and shows whichever tab is open.
 
 ## Store and pub-sub
 
@@ -72,6 +74,15 @@ are on unless the system settings turn one off. A language turned off behaves
 as if its toolchain were missing: its projects stay readable, but `submit`,
 `check` and `test` are refused and the Workspace page says the language is
 turned off (D-22).
+
+## Usage
+
+The Usage tab (`src/usage_summary.gleam`) shows the usage summary from
+`GET /usage-summary?period=<30|90|all>&since=<version>` (D-266 point 10). The
+reply is `{"text": ..., "notice": ..., "versions": [...]}`: the summary, or why
+there is none, and the Solace versions recorded, newest first. It is asked for
+each time the tab opens and after each choice. Copy summary copies the text on
+the page as it is; the text can also be selected by hand.
 
 ## About
 

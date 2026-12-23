@@ -131,15 +131,21 @@ pub(crate) fn all_tasks(top: &Path) -> Result<Vec<Value>, Failure> {
         let p = entry?.path();
         if p.extension().is_some_and(|x| x == "json") {
             // One unreadable file (empty after a crash) must not hide the rest.
-            match read_task_with(top, &p, &mut flows, &mut features) {
+            match read_listed_parts(&p).and_then(|parts| read_task_with(top, &p, parts, &mut flows, &mut features)) {
                 Ok(t) => {
+                    let damaged = refuse_damaged(&t);
+                    if let Err(e) = &damaged {
+                        let message = format!("listing task {} without its conversation", t["id"].as_str().unwrap_or(""));
+                        crate::error_log::error("board::task_model.all_tasks", &message, Some(&e.0));
+                    }
                     // A re-home that fails (a folder that can't move) is logged and
                     // leaves the task as it was, marked: one task must not hide the listing.
                     let mut t = match &members {
-                        Ok(ms) if rehome_to(top, ms, &t).is_some() => match crate::tasks::rehome(top, &t) {
+                        Ok(ms) if damaged.is_ok() && rehome_to(top, ms, &t).is_some() => match crate::tasks::rehome(top, &t) {
                             Ok(moved) => moved,
                             Err(e) => {
-                                eprintln!("re-homing task {}: {}", t["id"].as_str().unwrap_or(""), e.0);
+                                let message = format!("re-homing task {}", t["id"].as_str().unwrap_or(""));
+                                crate::error_log::error("board::task_model.all_tasks", &message, Some(&e.0));
                                 t
                             }
                         },
@@ -150,7 +156,9 @@ pub(crate) fn all_tasks(top: &Path) -> Result<Vec<Value>, Failure> {
                     }
                     out.push(t);
                 }
-                Err(e) => eprintln!("skipping task file {}: {}", p.display(), e.0),
+                Err(e) => {
+                    crate::error_log::error("board::task_model.all_tasks", &format!("skipping task file {}", p.display()), Some(&e.0))
+                }
             }
         }
     }
@@ -159,18 +167,19 @@ pub(crate) fn all_tasks(top: &Path) -> Result<Vec<Value>, Failure> {
 }
 
 pub(crate) fn read_task(top: &Path, path: &Path) -> Result<Value, Failure> {
-    read_task_with(top, path, &mut HashMap::new(), &mut HashMap::new())
+    read_task_with(top, path, read_parts(path)?, &mut HashMap::new(), &mut HashMap::new())
 }
 
-/// `read_task`, taking each home's workflow and each feature from `flows` and
-/// `features` once they have been read.
+/// `read_task` of the file at `path`, whose `parts` were read, taking each home's
+/// workflow and each feature from `flows` and `features` once they have been read.
 fn read_task_with(
     top: &Path,
     path: &Path,
+    parts: Value,
     flows: &mut HashMap<PathBuf, Value>,
     features: &mut HashMap<String, Option<Value>>,
 ) -> Result<Value, Failure> {
-    let mut t = with_local_defaults(read_parts(path)?);
+    let mut t = with_local_defaults(parts);
     // The default workflow's `done` column is now `complete`; tasks saved before still say `done`.
     let home = scope::path(top, t["home"].as_str().unwrap_or("."));
     let mut workflow = |home: &PathBuf| -> Result<Value, Failure> {
@@ -607,6 +616,7 @@ fn continue_answered(t: &mut Value) {
 
 fn action(s: &Store, w: &Value, t: &mut Value, body: &Value) -> Result<Option<(String, Value)>, Failure> {
     let name = body["action"].as_str().unwrap_or("");
+    crate::board::run_log::pressed(t["id"].as_str(), name);
     let allowed = allowed(w, t);
     if held_by_feature(w, t, name) {
         return err("E7001", "a task with a feature goes back to the backlog only through its feature");
@@ -731,16 +741,18 @@ fn action(s: &Store, w: &Value, t: &mut Value, body: &Value) -> Result<Option<(S
     *t = proposed;
     // Leaving a final column says so on the task (D-108).
     if let Some((from, to)) = left {
-        let text = format!("The human brought this task back from {} to {}.", from.as_str().unwrap_or(""), to.as_str().unwrap_or(""));
+        let text = format!("{BROUGHT_BACK}{} to {}.", from.as_str().unwrap_or(""), to.as_str().unwrap_or(""));
         note(t, "solace", None, &text);
     }
     if let Some(text) = body["text"].as_str()
         && run != "discuss"
     {
         note(t, "human", None, text);
+        crate::board::run_usage::message_sent(&scope::top(&s.root), "task", &t["notes"], None);
         for q in t["questions"].as_array_mut().unwrap() {
             if q["answer"].is_null() {
                 q["answer"] = json!(text);
+                crate::board::run_usage::answered(&scope::top(&s.root), q, false);
             }
         }
     }
@@ -760,12 +772,16 @@ fn action(s: &Store, w: &Value, t: &mut Value, body: &Value) -> Result<Option<(S
             "state":"running",
             "started":now(),
             "log":log,
+            "counting":true,
             "fresh":run == "new_work" || a["revert"] == true
         });
-        t["runs"].as_array_mut().unwrap().push(entry);
+        let runs = t["runs"].as_array_mut().unwrap();
+        crate::board::run_usage::starting(&scope::top(&s.root), runs, kind);
+        runs.push(entry);
         // The discussion's first message is its first turn.
         if kind == "discuss" {
             note(t, "human", Some(&rid), body["text"].as_str().unwrap_or(""));
+            crate::board::run_usage::message_sent(&scope::top(&s.root), kind, &t["notes"], Some(&rid));
         }
         t["finished"] = Value::Null;
         if kind == "work" {
@@ -991,6 +1007,9 @@ pub(crate) fn change(root: &Path, tid: &str, method: &str, rest: &[&str], body: 
                     // While a discussion is going, a human note is its next turn.
                     let discussing = discussion(&t);
                     note(&mut t, "human", discussing.as_deref(), text);
+                    crate::board::run_log::message_received(Some(tid), discussing.as_deref(), "message");
+                    let to = if discussing.is_some() { "discuss" } else { "task" };
+                    crate::board::run_usage::message_sent(&scope::top(root), to, &t["notes"], discussing.as_deref());
                     if discussing.is_some() {
                         t["attention"] = Value::Null;
                     }
@@ -1024,6 +1043,11 @@ pub(crate) fn change(root: &Path, tid: &str, method: &str, rest: &[&str], body: 
                     } else if !q["settings"].is_null() && answer == "Approve" {
                         apply_settings(root, &title, q)?;
                     }
+                    let kind = ["decision", "task"].into_iter().find(|k| q["settings"].get(*k).is_some()).unwrap_or("settings");
+                    let run = crate::error_log::run_facts(Some(tid), &json!({"id": q["run"]}));
+                    crate::decisions::log_not_applied("board::task_model.change", run, kind, q["answer"].as_str().unwrap_or(""));
+                    crate::board::run_log::message_received(Some(tid), q["run"].as_str(), "answer");
+                    crate::board::run_usage::answered(&scope::top(root), q, body.get("text").is_none());
                     if let Some(id) = blocked_by {
                         let mut deps = t["dependsOn"].as_array().cloned().unwrap_or_default();
                         deps.push(json!(id));
@@ -1072,11 +1096,12 @@ fn act(root: &Path, s: &Store, w: &Value, t: &mut Value, body: &Value) -> Result
 /// A completed task's last work summary and review file their tech debt (D-112);
 /// its conversation goes.
 fn completed(root: &Path, tid: &str, t: &mut Value, was_final: bool, a: &Value) -> After {
-    // Completed with its changes kept, not canceled: the last work summary's
-    // and review's tech debt is filed.
+    // Completed with its changes kept, not canceled: it is recorded, and the
+    // last work summary's and review's tech debt is filed.
     let debt = if !was_final && a["revert"] != true {
+        crate::board::task_usage::completed(t);
         tech_debt(&scope::top(root), t).unwrap_or_else(|e| {
-            eprintln!("filing tech debt of task {tid}: {}", e.0);
+            crate::error_log::error("board::task_model.completed", &format!("filing tech debt of task {tid}"), Some(&e.0));
             None
         })
     } else {
@@ -1161,7 +1186,7 @@ pub(super) fn record_used(model: &str, used: &str, label: &str) {
     if all["used"][model] != record {
         all["used"][model] = record;
         if let Err(e) = save_models(&path, &all) {
-            eprintln!("solace: could not record the model a run used: {}", e.0);
+            crate::error_log::error("board::task_model.record_used", "solace: could not record the model a run used", Some(&e.0));
         }
     }
 }
@@ -1440,12 +1465,15 @@ pub(crate) fn message(w: &Value, t: &mut Value, m: &Value) -> Result<(), Failure
                     } else {
                         end_run(&mut t["runs"][i], "finished");
                         move_to(w, t, &w["events"]["finished"])?;
+                        if column(w, t)["final"] == true {
+                            crate::board::task_usage::completed(t);
+                        }
                     }
                     t["finished"] = json!({"kind":t["runs"][i]["kind"],"outcome":t["runs"][i]["outcome"],"time":now()});
                 }
                 "ask" => {
                     t["runs"][i]["answers_before"] = json!(answered(t));
-                    t["questions"].as_array_mut().unwrap().push(m["question"].clone());
+                    ask(t, &m["question"]);
                     t["runs"][i]["state"] = json!("waiting");
                     hold(t, "an agent asked a question");
                     // An investigation waits in planning; `investigate` continues it.
@@ -1469,7 +1497,7 @@ pub(crate) fn message(w: &Value, t: &mut Value, m: &Value) -> Result<(), Failure
                 return Ok(());
             }
             t["runs"][i]["answers_before"] = json!(answered(t));
-            t["questions"].as_array_mut().unwrap().push(m["question"].clone());
+            ask(t, &m["question"]);
             t["runs"][i]["state"] = json!("waiting");
             // A discussion otherwise waits for a note; this wait ends with the answer.
             if t["runs"][i]["kind"] == "discuss" {
@@ -1525,7 +1553,8 @@ pub(crate) fn message(w: &Value, t: &mut Value, m: &Value) -> Result<(), Failure
 
 /// Ends runs a previous server left going, as after a restart. `announce`
 /// logs the workflow; a project joining a served board is in its snapshot.
-pub(crate) fn recover_project(root: &Path, announce: bool) -> Result<(), Failure> {
+/// `why` is why the previous server stopped, when known.
+pub(crate) fn recover_project(root: &Path, announce: bool, why: Option<&str>) -> Result<(), Failure> {
     let guard = lock(root)?;
     let s = open(root)?;
     let w = flow(root)?;
@@ -1533,9 +1562,15 @@ pub(crate) fn recover_project(root: &Path, announce: bool) -> Result<(), Failure
     if announce {
         event(&s, json!({"workflow":w}))?;
     }
+    let restarted = crate::board::stops::restart_note("the Solace server restarted while an agent was working", why);
     for mut t in tasks(root)? {
+        let tid = t["id"].as_str().unwrap_or("").to_string();
+        let runs = t["runs"].as_array().into_iter().flatten();
+        let exiting: Vec<Value> = runs.filter(|r| r["state"] == "ended" && r["counting"] == true).cloned().collect();
         if active(&t) {
             let work = t["runs"].as_array().unwrap().iter().any(|r| r["state"] != "ended" && r["kind"] == "work");
+            let runs = t["runs"].as_array().unwrap().iter().enumerate();
+            let was_open: Vec<usize> = runs.filter(|(_, r)| r["state"] != "ended").map(|(i, _)| i).collect();
             end_runs(&mut t, "server restarted");
             for r in t["runs"].as_array_mut().unwrap() {
                 if r["outcome"] == "server restarted" {
@@ -1543,12 +1578,20 @@ pub(crate) fn recover_project(root: &Path, announce: bool) -> Result<(), Failure
                 }
             }
             if work {
-                hold(&mut t, "the Solace server restarted while an agent was working");
+                hold(&mut t, &restarted);
                 on_event(&w, &mut t, "failed")?;
             } else {
-                flag(&mut t, "the Solace server restarted while an agent was working");
+                flag(&mut t, &restarted);
             }
             crate::tasks::put(&s, &t)?;
+            for i in was_open {
+                let took = crate::board::run_usage::ended_by_restart(&scope::top(root), t["runs"].as_array().unwrap(), i);
+                crate::board::task_usage::run_counted(root, &tid, t["runs"][i]["id"].as_str().unwrap_or(""), took);
+            }
+        }
+        for run in exiting {
+            let took = crate::board::run_usage::exit_missed(&run);
+            crate::board::task_usage::run_counted(root, &tid, run["id"].as_str().unwrap_or(""), took);
         }
     }
     Ok(())
@@ -1695,17 +1738,8 @@ pub(crate) fn split(t: &Value) -> (Value, Value) {
 /// The shared file with its local part's fields on top, before load-time
 /// checks and defaults: what a split writes back.
 pub(crate) fn read_parts(path: &Path) -> Result<Value, Failure> {
-    let mut t: Value = jsonx::read(path)?;
-    let local_path = local_path(path);
-    if let Some(local) = jsonx::read_opt(&local_path)
-        && (!has_local_fields(&t) || !older(&local_path, path))
-        && let (Some(t), Some(local)) = (t.as_object_mut(), local.as_object())
-    {
-        for (key, value) in local {
-            t.insert(key.clone(), value.clone());
-        }
-    }
-    Ok(t)
+    let shared = jsonx::read(path)?;
+    Ok(with_local_part(path, shared, read_local_part(path)?))
 }
 
 /// What a task with no local part reads as: empty conversations and no run state.
@@ -1767,4 +1801,94 @@ pub(crate) fn ended_text(run: &Value) -> String {
     let at = run["ended"].as_u64().map(|t| format!(" at {}", super::agents::utc_text(t))).unwrap_or_default();
     let how = run["outcome"].as_str().map(|o| format!(", {o}")).unwrap_or_default();
     format!("This run ended{at}{how}; start a new one")
+}
+
+/// Task `tid` and where its run `rid` is, read again for a short time while
+/// either of the task's files can't be read.
+pub(crate) fn task_and_run(root: &Path, tid: &str, rid: &str) -> Result<(Value, usize), Failure> {
+    jsonx::retry_read(|| {
+        let t = task(root, tid)?;
+        let i = run_at(&t, rid)?;
+        Ok((t, i))
+    })
+}
+
+/// How the note of a task that left a final column starts (D-108).
+const BROUGHT_BACK: &str = "The human brought this task back from ";
+
+/// When the task last left a final column. Notes stay on the computer that
+/// wrote them, so a task reopened on another one has no time here.
+pub(crate) fn reopened_time(t: &Value) -> Option<u64> {
+    let notes = t["notes"].as_array()?;
+    let back = |n: &&Value| n["author"] == "solace" && n["text"].as_str().is_some_and(|text| text.starts_with(BROUGHT_BACK));
+    notes.iter().rev().find(back)?["time"].as_u64()
+}
+
+/// `read_parts` of a file its folder lists, so one that is missing is looked for
+/// again. A task whose local file is damaged is its shared fields alone, with the
+/// reason under `LOCAL_ERROR` (D-269).
+fn read_listed_parts(path: &Path) -> Result<Value, Failure> {
+    let shared = match jsonx::look_again(|| jsonx::read_existing(path))? {
+        Some(t) => t,
+        None => jsonx::read(path)?,
+    };
+    match read_local_part(path) {
+        Ok(local) => Ok(with_local_part(path, shared, local)),
+        Err(e) => {
+            let (mut shared, _) = split(&shared);
+            shared[LOCAL_ERROR] = json!(e.0);
+            Ok(shared)
+        }
+    }
+}
+
+/// The shared file `t`, read from `path`, with its `local` part's fields on top.
+fn with_local_part(path: &Path, mut t: Value, local: Option<Value>) -> Value {
+    if let Some(local) = local
+        && (!has_local_fields(&t) || !older(&local_path(path), path))
+        && let (Some(t), Some(local)) = (t.as_object_mut(), local.as_object())
+    {
+        for (key, value) in local {
+            t.insert(key.clone(), value.clone());
+        }
+    }
+    t
+}
+
+/// The field of a listed task that says why its local file can't be read. No
+/// file holds it: a task that has it is never saved.
+const LOCAL_ERROR: &str = "localError";
+
+/// The local part of the task whose shared file is `path`, or `None` when it has
+/// none. A file that can't be read, or holds no task part, is an error.
+pub(crate) fn read_local_part(path: &Path) -> Result<Option<Value>, Failure> {
+    let local_path = local_path(path);
+    let damaged =
+        |why: &str| Failure(format!("this task's notes, questions and runs can't be read from {}: {why}", local_path.display()), 1);
+    let Some(local) = jsonx::read_existing(&local_path).map_err(|e| damaged(&e.0))? else { return Ok(None) };
+    if !local.is_object() {
+        return Err(damaged("it holds no task"));
+    }
+    for key in ["notes", "questions", "runs"] {
+        if local.get(key).is_some_and(|v| !v.is_array() && !v.is_null()) {
+            return Err(damaged(&format!("its `{key}` is not a list")));
+        }
+    }
+    Ok(Some(local))
+}
+
+/// Refuses a listed task whose local file could not be read, with the reason
+/// (D-269): its empty conversation is not the task's.
+pub(crate) fn refuse_damaged(t: &Value) -> Result<(), Failure> {
+    match t[LOCAL_ERROR].as_str() {
+        Some(why) => Err(Failure(why.into(), 1)),
+        None => Ok(()),
+    }
+}
+
+/// Puts an agent's question on the task, with when it was asked.
+fn ask(t: &mut Value, question: &Value) {
+    let mut question = question.clone();
+    question["time"] = json!(now());
+    t["questions"].as_array_mut().unwrap().push(question);
 }

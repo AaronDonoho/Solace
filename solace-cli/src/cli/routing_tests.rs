@@ -252,3 +252,124 @@ fn a_line_longer_than_a_page_is_read_across_pages() {
     assert_eq!(shown, draft);
 }
 
+#[test]
+fn serve_takes_the_apps_start_id_and_handoff() {
+    let hex: String = r#"{"server":"a"}"#.bytes().map(|b| format!("{b:02x}")).collect();
+    let (port, id, handoff) = super::serve_options(&["--port", "4000", "--start-id", "s1", "--handoff", &hex]).unwrap().unwrap();
+    assert_eq!((port, id.as_deref(), handoff), (4000, Some("s1"), serde_json::json!({"server": "a"})));
+    assert_eq!(super::serve_options(&[]).unwrap().map(|o| o.0), Some(3030));
+    assert!(super::serve_options(&["--port"]).unwrap().is_none());
+    assert!(super::serve_options(&["--other", "x"]).unwrap().is_none());
+}
+
+/// The reply of a command that fails as an agent sends it, and the error,
+/// refused and event entries it leaves in the error log.
+fn failed_command(command: &str, run: &mut dyn FnMut(&[String], usize) -> crate::failure::Out) -> (String, [Vec<serde_json::Value>; 3]) {
+    use crate::error_log::{Severity, logged, with_log};
+    let log = crate::testing::Scratch::new();
+    with_log(&log, || {
+        let (out, failed) = crate::cli::batching::batch(&[command], 10_000, run);
+        assert!(failed, "{command}: {out}");
+        (out, [logged(Severity::Error), logged(Severity::Refused), logged(Severity::Event)])
+    })
+}
+
+#[test]
+fn an_agents_everyday_failures_leave_no_entry() {
+    if !crate::language::cargo::installed() {
+        return;
+    }
+    let long = format!("write {}.txt", "x".repeat(300));
+    for (command, text, reply) in [
+        ("view missing_name", "", "E1001 unknown name"),
+        ("submit crate.one", "pub fn one() -> i32 {\n    \"one\"\n}\n", "mismatched types"),
+        ("test --all", "", "one_is_two"),
+        ("read src", "", "io error: Is a directory"),
+        ("read src --tail 2", "", "io error: Is a directory"),
+        ("write docs", "hi\n", "io error: Is a directory (os error 21)"),
+        ("write notes.txt/x", "hi\n", "io error: File exists"),
+        ("write", "*** Begin Patch\n*** Add File: notes.txt/x\n+hi\n*** End Patch\n", "io error: File exists"),
+        ("write notes.txt/x/y", "hi\n", "io error: Not a directory"),
+        ("write a\0b.txt", "hi\n", "unexpected NUL byte"),
+        (&long, "hi\n", "io error: File name too long"),
+        ("move docs/a.md notes.txt/x/y", "", "io error: Not a directory"),
+    ] {
+        let (root, _store) =
+            crate::testing::rust_project("pub fn one() -> i32 {\n    1\n}\n\n#[test]\nfn one_is_two() {\n    assert_eq!(one(), 2);\n}\n");
+        let root = root.with(&[("notes.txt", "a note\n"), ("docs/a.md", "a page\n")]);
+        let (out, entries) = run_in(&root, command, text);
+        assert!(out.contains(reply), "{command}: {out}");
+        assert!(entries.iter().all(Vec::is_empty), "{command}: {entries:?}");
+    }
+}
+
+#[test]
+fn a_store_that_cannot_be_read_is_logged_once_without_its_text() {
+    let root = crate::testing::Scratch::new().with(&[(".solace/store.db", &"private_code() ".repeat(100))]);
+    let (out, [errors, refused, _]) = run_in(&root, "view private_code", "");
+    assert!(out.contains("store error: "), "{out}");
+    assert_eq!((errors.len(), refused.len()), (1, 0), "{errors:?} {refused:?}");
+    assert_eq!((&errors[0]["action"], &errors[0]["exit"]), (&serde_json::json!("view"), &serde_json::json!(1)));
+    assert!(errors[0]["cause"].as_str().is_some_and(|c| c.contains("not a database")), "{}", errors[0]);
+    assert!(!errors[0].to_string().contains("private_code"), "{}", errors[0]);
+}
+
+#[test]
+fn an_unreadable_run_record_is_logged_but_a_missing_one_is_not() {
+    let root = crate::testing::Scratch::new().with(&[(".solace/strategy/runs/r1.json", "{\"notes\": private_code()")]);
+    let view = |rid: &str| {
+        failed_command("view app", &mut |args, _| {
+            let words: Vec<&str> = args.iter().map(String::as_str).collect();
+            crate::board::strategy_guard(&root, rid, &words).map(|()| String::new())
+        })
+    };
+    let (out, [errors, refused, _]) = view("r1");
+    assert!(out.starts_with("E7023"), "{out}");
+    assert_eq!((errors.len(), refused.len()), (1, 0), "{errors:?} {refused:?}");
+    assert_eq!(errors[0]["code"], "E7023");
+    assert!(errors[0]["cause"].as_str().is_some_and(|c| c.starts_with("invalid JSON at line 1")), "{}", errors[0]);
+    assert!(!errors[0].to_string().contains("private_code"), "{}", errors[0]);
+    let (out, entries) = view("r2");
+    assert!(out.starts_with("E7023"), "{out}");
+    assert!(entries.iter().all(Vec::is_empty), "{entries:?}");
+}
+
+#[test]
+fn a_fault_is_reported_with_exit_code_1() {
+    let e = crate::cli::routing::command_report(Err(std::io::Error::other("gone").into()), 1000).unwrap_err();
+    assert_eq!((e.0.as_str(), e.exit()), ("exit code: 1\nio error: gone", 1));
+    assert_eq!(e.cause().as_deref(), Some("gone"));
+}
+
+/// `command` with `text`, run in the project at `root` as an agent's is.
+fn run_in(root: &std::path::Path, command: &str, text: &str) -> (String, [Vec<serde_json::Value>; 3]) {
+    failed_command(command, &mut |args, budget| {
+        crate::cli::routing::with_root(root, || crate::cli::routing::run_options(args, &mut || Ok(text.to_string()), None, budget, &[]))
+    })
+}
+
+#[test]
+fn a_run_record_that_is_a_folder_is_logged() {
+    let root = crate::testing::Scratch::new().with(&[(".solace/strategy/runs/r1.json/inner", "")]);
+    let (out, [errors, refused, _]) =
+        failed_command("view app", &mut |_, _| crate::board::strategy_guard(&root, "r1", &["view", "app"]).map(|()| String::new()));
+    assert!(out.starts_with("E7023"), "{out}");
+    assert_eq!((errors.len(), refused.len()), (1, 0), "{errors:?} {refused:?}");
+    assert_eq!(errors[0]["cause"], "Is a directory (os error 21)");
+}
+
+#[test]
+fn a_write_to_a_folder_or_under_a_file_blocks_no_later_command() {
+    for command in ["write docs", "write notes.txt/x"] {
+        let p = crate::testing::project(&[("src/app.gleam", "pub fn one() { 1 }\n"), ("docs/a.md", "a page\n"), ("notes.txt", "a note\n")]);
+        let (out, _) = run_in(&p.root, command, "hi\n");
+        assert!(out.contains("io error: "), "{command}: {out}");
+        assert_eq!(std::fs::read_dir(p.root.join(".solace/pending")).map_or(0, |records| records.count()), 0, "{command}");
+        let args = ["read".to_string(), "notes.txt".to_string()];
+        let read = crate::cli::routing::with_root(&p.root, || {
+            crate::cli::routing::run_options(&args, &mut || Ok(String::new()), None, 10_000, &[])
+        });
+        assert_eq!(read.unwrap(), "a note\n", "{command}");
+    }
+}
+

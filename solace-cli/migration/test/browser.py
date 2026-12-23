@@ -1,12 +1,11 @@
-"""Exercise the built custom element in a real headless browser."""
+"""Exercise the built custom element in a real headless browser.
+
+Setup (once, by the human): pip install playwright; playwright install chromium.
+"""
 import functools
 import http.server
 import json
-import os
 from pathlib import Path
-import shutil
-import subprocess
-import tempfile
 import threading
 from urllib.parse import parse_qs, urlsplit
 
@@ -48,32 +47,36 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         else:
             self.reply({"code": "fixture", "message": "unexpected request"})
 
-browser = next((path for name in ["chromium", "chromium-browser", "google-chrome", "brave-browser", "brave"]
-                if (path := shutil.which(name))), None)
-if not browser:
-    raise SystemExit("No Chromium browser installed; component browser check could not run")
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(ROOT)))
-threading.Thread(target=server.serve_forever, daemon=True).start()
-try:
-    with tempfile.TemporaryDirectory(prefix="migration-browser-") as profile:
-        command = [browser, "--headless=new", "--no-sandbox", "--disable-gpu",
-            "--no-proxy-server", "--user-data-dir=" + profile,
-            f"http://127.0.0.1:{server.server_port}/test/component.html"]
-        environment = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
-        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=environment)
+def check_component(browser):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(ROOT)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        browser.new_page().goto(f"http://127.0.0.1:{server.server_port}/test/component.html", wait_until="commit")
+        if not RESULT.wait(20):
+            raise SystemExit("Browser fixture timed out. Requests: " + repr(REQUESTS))
+        if RESULT_VALUE.get("status") != "passed":
+            raise SystemExit("Component browser check failed: " + RESULT_VALUE.get("error", "")
+                             + "\nRequests: " + repr(REQUESTS))
+        print("Component browser check passed: standalone mount, registration, shadow CSS isolation, inputs, root POST, independent instances, disconnect and reconnect.")
+    finally:
+        server.shutdown()
+
+def main():
+    try:
+        from playwright.sync_api import sync_playwright, Error as PlaywrightError
+    except ImportError:
+        raise SystemExit("Playwright is missing: run `pip install playwright`, then `playwright install chromium`.")
+    with sync_playwright() as pw:
         try:
-            if not RESULT.wait(20):
-                raise SystemExit("Browser fixture timed out. Requests: " + repr(REQUESTS))
-            if RESULT_VALUE.get("status") != "passed":
-                raise SystemExit("Component browser check failed: " + RESULT_VALUE.get("error", "")
-                                 + "\nRequests: " + repr(REQUESTS))
-            print("Component browser check passed: standalone mount, registration, shadow CSS isolation, inputs, root POST, independent instances, disconnect and reconnect.")
+            browser = pw.chromium.launch(args=["--no-proxy-server"])
+        except PlaywrightError as error:
+            if "Executable doesn't exist" in str(error):
+                raise SystemExit("Chromium for Playwright is missing: run `playwright install chromium`.")
+            raise
+        try:
+            check_component(browser)
         finally:
-            process.terminate()
-            try:
-                process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-finally:
-    server.shutdown()
+            browser.close()
+
+if __name__ == "__main__":
+    main()

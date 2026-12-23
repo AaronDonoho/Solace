@@ -71,13 +71,13 @@ pub(crate) fn read_part(root: &Path, name: &str, args: &[&str], budget: usize) -
             let len = pos.min(buf.len() as u64) as usize;
             pos -= len as u64;
             reader.seek(SeekFrom::Start(pos))?;
-            reader.read_exact(&mut buf[..len])?;
+            reader.read_exact(&mut buf[..len]).map_err(crate::failure::named_path_failure)?;
             newlines += buf[..len].iter().filter(|&&b| b == b'\n').count();
         }
         reader.seek(SeekFrom::Start(pos))?;
         let mut lines = std::collections::VecDeque::new();
         for line in reader.lines() {
-            lines.push_back(line?);
+            lines.push_back(line.map_err(crate::failure::named_path_failure)?);
             if lines.len() > n {
                 lines.pop_front();
             }
@@ -97,7 +97,7 @@ pub(crate) fn read_part(root: &Path, name: &str, args: &[&str], budget: usize) -
         let mut line = Vec::new();
         let mut oversized = false;
         loop {
-            let available = reader.fill_buf()?;
+            let available = reader.fill_buf().map_err(crate::failure::named_path_failure)?;
             if available.is_empty() {
                 break;
             }
@@ -243,9 +243,14 @@ pub(crate) fn write(root: &Path, v: &toml::Value, name: &str, new: &str, replace
             ),
         );
     }
+    if p.is_dir() {
+        fs::read(&p).map_err(crate::failure::named_path_failure)?;
+    }
     let journal = journal(root, name, &before)?;
-    fs::create_dir_all(p.parent().unwrap())?;
-    let result = fs::write(&p, &text).map_err(Failure::from).and_then(|_| validate(root, v, name, &p, &text));
+    let result = fs::create_dir_all(p.parent().unwrap())
+        .and_then(|_| fs::write(&p, &text))
+        .map_err(crate::failure::named_path_failure)
+        .and_then(|_| validate(root, v, name, &p, &text));
     // A write that fails validation is put back and leaves no record, so
     // a failed command keeps no undo for it; one that succeeded keeps its
     // record until the outer transaction commits, even if the command then fails.
@@ -422,7 +427,7 @@ fn write_patch(store: &Store, v: &toml::Value, raw: &str) -> Out {
             None => fs::remove_file(p),
         };
         if let Err(e) = wrote {
-            result = Err(e.into());
+            result = Err(crate::failure::named_path_failure(e));
             break;
         }
     }
@@ -766,7 +771,7 @@ pub fn move_files(src: &Path, sv: &toml::Value, from: &str, dst: &Path, dv: &tom
             _ if e.raw_os_error() == Some(EXDEV) => {
                 error("E6002", &to, "the two places are on different file systems, so the move can't be one step")
             }
-            _ => Err(e.into()),
+            _ => Err(crate::failure::named_path_failure(e)),
         };
     }
     // What this session read keeps counting as read under the new name.

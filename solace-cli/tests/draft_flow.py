@@ -60,15 +60,13 @@ CLICK = r"""
 }
 """
 
-CLICK_TEXT = r"""
+# Only what shows in the open task: the page around it has buttons with the same words.
+CLICK_TASK_TEXT = r"""
 ([selector, text]) => {
 """ + DEEP + r"""
-  const el = deep(document, root => {
-    for (const hit of root.querySelectorAll(selector)) {
-      if ((hit.textContent || '').trim().startsWith(text)) return hit;
-    }
-    return null;
-  });
+  const task = deep(document, root => root.querySelector('solace-task'));
+  const el = [...(task?.shadowRoot?.querySelectorAll(selector) || [])].find(
+    hit => hit.checkVisibility() && (hit.textContent || '').trim().startsWith(text));
   if (!el) return false;
   el.click();
   return true;
@@ -100,8 +98,8 @@ def click(page, selector, what):
     page.wait_for_timeout(100)
 
 
-def click_text(page, selector, text, what):
-    if not page.evaluate(CLICK_TEXT, [selector, text]):
+def click_task_text(page, selector, text, what):
+    if not page.evaluate(CLICK_TASK_TEXT, [selector, text]):
         fail(f'could not find {what}')
     page.wait_for_timeout(100)
 
@@ -145,7 +143,7 @@ def main():
             page = browser.new_page(viewport={'width': 1440, 'height': 900})
             try:
                 open_task(page, url)
-                click_text(page, '[role=tab]', 'Notes', 'the Notes tab')
+                click_task_text(page, '[role=tab]', 'Notes', 'the Notes tab')
                 page.wait_for_function(FIND, arg='button.add-note', timeout=10000)
                 click(page, 'button.add-note', 'Add note')
                 type_in(page, 'note-text', 'A browser note')
@@ -173,7 +171,7 @@ def main():
                 if page.evaluate(FIND, '#note-text'):
                     fail('a sent note draft came back after reload')
 
-                click_text(page, 'button', 'Edit', 'Edit')
+                click_task_text(page, 'button', 'Edit', 'Edit')
                 type_in(page, 'edit-body', 'A browser description')
                 wait_for_draft(page, body_key, 'A browser description')
 
@@ -181,7 +179,7 @@ def main():
                 page.wait_for_function(READY, arg='#edit-body', timeout=15000)
                 wait_for_value(page, 'edit-body', 'A browser description')
 
-                click_text(page, 'button', 'Save', 'Save')
+                click_task_text(page, 'button', 'Save', 'Save')
                 page.wait_for_function(ABSENT, arg='edit-body', timeout=10000)
                 page.wait_for_function(
                     'key => localStorage.getItem(key) === null',

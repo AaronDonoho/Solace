@@ -76,6 +76,6 @@ pub(crate) fn main(mut args: Vec<String>) -> (String, i32) {
     })();
     match result {
         Ok(out) => (out, 0),
-        Err(Failure(msg, code)) => (format!("{msg}\n"), code),
+        Err(e) => (format!("{}\n", e.0), e.exit()),
     }
 }

@@ -509,7 +509,7 @@ fn back_to_planning_waits_for_the_run_and_keeps_changes() {
 }
 
 /// A workflow whose `finished` event targets a final column, so `task done` settles.
-const DONE_IS_FINAL: &str = concat!(
+pub(crate) const DONE_IS_FINAL: &str = concat!(
     "[board]\nevents = { asked = \"todo\", finished = \"done\", failed = \"todo\" }\n",
     "[[board.columns]]\nid = \"todo\"\nactions = [\"cancel\"]\n",
     "[[board.columns]]\nid = \"done\"\nfinal = true\n",
@@ -1555,7 +1555,7 @@ fn settling_keeps_every_non_busy_checkpoint_error() {
         st.db.execute_batch("ROLLBACK").unwrap();
     }
     assert_eq!(e.0, "a: store error: database table is locked\nb: store error: database table is locked", "{}", e.0);
-    assert_eq!(e.1, 1);
+    assert_eq!(e.exit(), 1);
 }
 
 /// Every project's checkpoint error is reported, with the first one's code.
@@ -3222,6 +3222,7 @@ fn a_design_brief_holds_the_design_and_the_workspace() {
 
 /// Starting a review from Assigned puts the task in Review; starting one from
 /// Review keeps it there with its approval, and an open run still refuses it.
+/// Each case has its own task: a started agent writes its task from its own thread.
 #[test]
 fn review_moves_the_task_to_review() {
     let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
@@ -3230,25 +3231,22 @@ fn review_moves_the_task_to_review() {
     fs::write(&config, "[[models]]\nid = \"test\"\nlabel = \"Test\"\nagent = \"codex\"\nrun = [\"sh\"]\n").unwrap();
     setup::with_config(&config, || {
         let start = |id: &str| api(&s.root, "POST", &format!("/tasks/{id}/actions"), json!({"action": "review", "model": "test"}));
-        let t = api(&s.root, "POST", "/tasks", json!({"title": "Review me"})).unwrap();
-        let id = t["id"].as_str().unwrap().to_string();
-        let put = |column: &str, stamps: Value, runs: Value| {
-            let mut v = task(&s.root, &id).unwrap();
+        let put = |column: &str, stamps: Value, runs: Value| -> String {
+            let mut v = api(&s.root, "POST", "/tasks", json!({"title": "Review me"})).unwrap();
             v["column"] = json!(column);
             v["stamps"] = stamps;
             v["runs"] = runs;
             tasks::put(&s, &v).unwrap();
+            v["id"].as_str().unwrap().to_string()
         };
-        put("assigned", json!({}), json!([]));
-        let moved = start(&id).unwrap();
+        let moved = start(&put("assigned", json!({}), json!([]))).unwrap();
         assert_eq!(moved["column"], "needs_review");
         let run = moved["runs"].as_array().unwrap().last().unwrap();
         assert_eq!((run["kind"].as_str(), run["state"].as_str()), (Some("review"), Some("running")));
-        put("needs_review", json!({"approved": {"who": "human", "time": 1}}), json!([]));
-        let kept = start(&id).unwrap();
+        let kept = start(&put("needs_review", json!({"approved": {"who": "human", "time": 1}}), json!([]))).unwrap();
         assert_eq!(kept["column"], "needs_review");
         assert!(kept["stamps"].get("approved").is_some(), "approval kept");
-        put("assigned", json!({}), json!([{"id": "r1", "kind": "work", "state": "running", "model": "test", "log": "/l"}]));
+        let id = put("assigned", json!({}), json!([{"id": "r1", "kind": "work", "state": "running", "model": "test", "log": "/l"}]));
         let e = start(&id).unwrap_err().0;
         assert!(e.starts_with("E7003"), "{e}");
         assert_eq!(task(&s.root, &id).unwrap()["column"], "assigned");
@@ -3613,7 +3611,7 @@ fn a_workflow_change_reaches_the_merged_and_project_streams() {
     assert_eq!(event["project"], "sub");
     assert_eq!(event["workflow"], w);
     assert_eq!(next_workflow(&mut one)["workflow"], w);
-    crate::board::task_model::recover_project(&sub, true).unwrap();
+    crate::board::task_model::recover_project(&sub, true, None).unwrap();
     assert_eq!(next_workflow(&mut merged)["project"], "sub");
     assert_eq!(next_workflow(&mut one)["workflow"], w);
 }
@@ -3919,16 +3917,7 @@ fn a_strategy_run_says_why_it_is_unknown_or_ended() {
 /// full, and its agent is told the run ended and to stop.
 #[test]
 fn a_proposal_from_an_ended_strategy_run_is_kept_as_a_note() {
-    let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
-    let top = scope::top(&p.root);
-    let runs = top.join(".solace/strategy/runs");
-    fs::create_dir_all(&runs).unwrap();
-    fs::create_dir_all(store_dir(&top)).unwrap();
-    let run = json!({"id":"r2","kind":"strategy","state":"ended","ended":1760000000u64,"outcome":"stopped",
-        "context":{"kind":"page"},"notes":[],"questions":[]});
-    fs::write(runs.join("r2.json"), run.to_string()).unwrap();
-    let server = fake_server(&top, |top, _| tasks::drain(top));
-    server.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (_p, top) = served_strategy_run("ended");
     let a = ["strategy", "task"];
     assert!(strategy_guard(&top, "r2", &a).is_ok());
     let e = strategy_command(&top, "r2", &a, &mut || Ok("{\"title\":\"Keep me\",\"body\":\"All of it\"}".into()), 10_000).unwrap_err().0;
@@ -3938,4 +3927,171 @@ fn a_proposal_from_an_ended_strategy_run_is_kept_as_a_note() {
     let note = run["notes"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap().to_string();
     assert!(note.starts_with("This run ended at Oct 9, 2025 8:53 AM (UTC), stopped; start a new one."), "{note}");
     assert!(note.contains("Create task \"Keep me\"") && note.contains("All of it"), "{note}");
+}
+
+/// A page strategy run `r2` in `state`, on a board whose fake server applies one message.
+fn served_strategy_run(state: &str) -> (testing::Project, PathBuf) {
+    let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let top = scope::top(&p.root);
+    let runs = top.join(".solace/strategy/runs");
+    fs::create_dir_all(&runs).unwrap();
+    fs::create_dir_all(store_dir(&top)).unwrap();
+    let mut run = json!({"id":"r2","kind":"strategy","state":state,"context":{"kind":"page"},"notes":[],"questions":[]});
+    if state == "ended" {
+        run["ended"] = json!(1760000000u64);
+        run["outcome"] = json!("stopped");
+    }
+    fs::write(runs.join("r2.json"), run.to_string()).unwrap();
+    let server = fake_server(&top, |top, _| tasks::drain(top));
+    server.recv_timeout(Duration::from_secs(5)).unwrap();
+    (p, top)
+}
+
+/// A decision sent after its run ended is kept in full, as the other proposals are.
+#[test]
+fn a_decision_from_an_ended_strategy_run_is_kept_as_a_note() {
+    let (_p, top) = served_strategy_run("ended");
+    let a = ["strategy", "decision"];
+    assert!(strategy_guard(&top, "r2", &a).is_ok());
+    let e = strategy_command(&top, "r2", &a, &mut || Ok("## Toolchain\nUse Rust.\nWhy: fast.".into()), 10_000).unwrap_err().0;
+    assert!(e.starts_with("E7003") && e.contains("Your proposal is kept in the run's notes"), "{e}");
+    let run = tasks::strategy_run(&top, "r2").unwrap();
+    assert_eq!(run["questions"], json!([]));
+    let note = run["notes"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap().to_string();
+    assert!(note.contains("Record decision \"Toolchain\"\n\nUse Rust.\nWhy: fast."), "{note}");
+}
+
+/// `strategy decision` puts a pending proposal on its run, and approving it
+/// adds the record.
+#[test]
+fn a_strategy_decision_is_asked_and_recorded_on_approval() {
+    let (_p, top) = served_strategy_run("running");
+    let a = ["strategy", "decision"];
+    strategy_guard(&top, "r2", &a).unwrap();
+    // The fake server stops after the message, which ends the wait for the human.
+    let e = strategy_command(&top, "r2", &a, &mut || Ok("## Toolchain\nUse Rust.\nWhy: fast.".into()), 10_000).unwrap_err().0;
+    assert!(e.contains("the board server stopped while waiting"), "{e}");
+    let run = tasks::strategy_run(&top, "r2").unwrap();
+    assert_eq!((&run["state"], run["questions"].as_array().unwrap().len()), (&json!("waiting"), 1));
+    let q = &run["questions"][0];
+    assert_eq!((&q["proposal"]["kind"], &q["answer"]), (&json!("decision"), &Value::Null));
+    assert!(q["text"].as_str().unwrap().starts_with("Record decision \"Toolchain\""), "{q}");
+    let answer = ["r2", "questions", q["id"].as_str().unwrap()];
+    tasks::strategy::strategy_runs_api(&top, "POST", &answer, json!({"option": "Approve"})).unwrap();
+    let log = fs::read_to_string(crate::decisions::file(&top)).unwrap();
+    assert!(log.contains("## D-1 Toolchain\n") && log.contains("\nUse Rust.\nWhy: fast.\n"), "{log}");
+}
+
+/// A word or flag after `strategy decision` is refused, naming the command, and nothing is sent.
+#[test]
+fn a_strategy_decision_takes_no_other_words() {
+    let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let top = scope::top(&p.root);
+    let refused = |word: &str| {
+        strategy_command(&top, "r2", &["strategy", "decision", word], &mut || panic!("the entry is not read"), 10_000).unwrap_err().0
+    };
+    let extra = refused("extra");
+    assert!(extra.contains("strategy decision with the entry in `text`") && !extra.contains("strategy list"), "{extra}");
+    let flag = refused("--text");
+    assert!(flag.starts_with("E7015") && flag.contains("`strategy decision`"), "{flag}");
+}
+
+/// A strategy agent's command check and its wait for the human go on when the
+/// record can't be read for a moment.
+#[test]
+fn a_strategy_agents_calls_outlive_a_brief_failed_read() {
+    let (_p, top) = served_strategy_run("running");
+    let record = top.join(".solace/strategy/runs/r2.json");
+    testing::while_broken(&record, testing::cut_short, || strategy_guard(&top, "r2", &["view", "app"])).unwrap();
+    let waited =
+        testing::while_broken(&record, testing::cut_short, || super::strategy::wait_strategy(&top, "r2", Some(Duration::from_millis(800))));
+    assert_eq!(waited.unwrap(), crate::board::delivery::WAIT_AGAIN);
+}
+
+/// A failed run is logged once, by the kind of failure and its exit code,
+/// never with the agent's words; the task's note still holds them.
+#[test]
+fn a_failed_run_is_logged_by_its_kind_without_the_agents_words() {
+    let said = "the project's secret plan";
+    let run = json!({"id":"r1","kind":"investigate","model":"m1","state":"running"});
+    let (p, tid, mut child, log) = exited(run, 1, &[json!({"type":"error","message":said})]);
+    let dir = p.root.join("error-log");
+    let errors = crate::error_log::with_log(&dir, || {
+        supervise(Watch::Task(&p.root, &tid), "r1", &mut child, &log, &json!({}), false, false, Duration::from_secs(3600), GRACEFUL_EXIT)
+            .unwrap();
+        crate::error_log::logged(crate::error_log::Severity::Error)
+    });
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let e = &errors[0];
+    assert_eq!(
+        (&e["message"], &e["task"], &e["run"], &e["runKind"], &e["model"], &e["exit"]),
+        (&json!("run failed: exited without finishing"), &json!(tid), &json!("r1"), &json!("investigate"), &json!("m1"), &json!(1))
+    );
+    assert!(!fs::read_to_string(dir.join("error.jsonl")).unwrap().contains("secret"));
+    assert!(task(&p.root, &tid).unwrap()["notes"].to_string().contains(said));
+}
+
+/// An expired sign-in and a usage limit are each logged by their kind.
+#[test]
+fn an_agents_stop_is_logged_by_its_kind() {
+    for (said, kind) in [
+        ("Failed to authenticate: OAuth session expired and could not be refreshed", "sign-in expired"),
+        ("You've hit your limit · resets 2pm (UTC)", "usage limit"),
+    ] {
+        let (p, tid, mut child, log) =
+            exited(json!({"id":"r1","kind":"work","state":"running"}), 1, &[json!({"type":"error","message":said})]);
+        let m = json!({"agent":"claude","model":"m"});
+        let errors = crate::error_log::with_log(&p.root.join("error-log"), || {
+            supervise(Watch::Task(&p.root, &tid), "r1", &mut child, &log, &m, false, false, Duration::from_secs(3600), GRACEFUL_EXIT)
+                .unwrap();
+            crate::error_log::logged(crate::error_log::Severity::Error)
+        });
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["message"], format!("run failed: {kind}"));
+        assert!(!errors[0].to_string().contains("resets"), "{}", errors[0]);
+    }
+}
+
+/// A human's note, answer and pressed action are logged as events, without
+/// their text; an approved settings change that can't be applied is refused.
+#[test]
+fn a_humans_messages_and_actions_are_logged_without_their_text() {
+    let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let s = open(&p.root).unwrap();
+    let mut t = api(&s.root, "POST", "/tasks", json!({"title":"Talk"})).unwrap();
+    let settings = json!({"file":"solace.toml","base":"not the file","proposed":"x = 1\n"});
+    t["questions"] = json!([{"id":"q1","text":"Change settings?","options":["Approve","Reject"],"answer":null,"settings":settings}]);
+    tasks::put(&s, &t).unwrap();
+    let tid = t["id"].as_str().unwrap().to_string();
+    let (events, refused) = crate::error_log::with_log(&p.root.join("error-log"), || {
+        api(&s.root, "POST", &format!("/tasks/{tid}/notes"), json!({"text":"a private note"})).unwrap();
+        api(&s.root, "POST", &format!("/tasks/{tid}/questions/q1"), json!({"option":"Approve"})).unwrap();
+        api(&s.root, "POST", &format!("/tasks/{tid}/actions"), json!({"action":"plan"})).unwrap();
+        (crate::error_log::logged(crate::error_log::Severity::Event), crate::error_log::logged(crate::error_log::Severity::Refused))
+    });
+    let said: Vec<&str> = events.iter().map(|e| e["message"].as_str().unwrap_or("")).collect();
+    assert_eq!(said, ["message received", "answer received", "action pressed: plan"], "{events:?}");
+    assert!(events.iter().all(|e| e["task"] == json!(tid)), "{events:?}");
+    assert!(!json!(events).to_string().contains("private"));
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!((&refused[0]["message"], &refused[0]["task"]), (&json!("settings proposal not applied"), &json!(tid)));
+}
+
+/// A listed task file that can't be found at first is still listed.
+#[test]
+fn all_tasks_lists_a_file_missing_for_a_moment() {
+    let root = testing::Scratch::new().with(&[(".solace/board/t1.json", r#"{"id":"t1","column":"backlog"}"#)]);
+    adopt_tasks(&root, &root).unwrap();
+    let (file, away) = (store_dir(&root).join("t1.json"), root.join("away.json"));
+    fs::rename(&file, &away).unwrap();
+    let late = root.join("late.json");
+    std::os::unix::fs::symlink(&late, &file).unwrap();
+    let mover = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::rename(away, late).unwrap();
+    });
+    let all = all_tasks(&root).unwrap();
+    mover.join().unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0]["id"], "t1");
 }

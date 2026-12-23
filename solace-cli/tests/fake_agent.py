@@ -22,6 +22,13 @@ if len(sys.argv) > 1 and sys.argv[1] == 'app-server':
             print(json.dumps({'jsonrpc': '2.0', 'id': msg.get('id'), 'result': {'userAgent': 'solace-fake'}}), flush=True)
         elif msg.get('method') == 'model/list':
             print(json.dumps({'jsonrpc': '2.0', 'id': msg.get('id'), 'result': {'data': models}}), flush=True)
+        elif msg.get('method') == 'account/rateLimits/read' and os.environ.get('SOLACE_FAKE_LIMITS'):
+            # The file holds the reply's `result` or `error`; empty, Codex never answers.
+            limits = Path(os.environ['SOLACE_FAKE_LIMITS'])
+            with limits.with_suffix('.asked').open('a') as f:
+                f.write(line)
+            if reply := limits.read_text():
+                print(json.dumps({'jsonrpc': '2.0', 'id': msg.get('id'), **json.loads(reply)}), flush=True)
     sys.exit(0)
 
 prompt = sys.stdin.read()
@@ -33,11 +40,18 @@ if os.environ['SOLACE_TASK'] in ('strategy', 'design'):
     kind = os.environ['SOLACE_TASK']
     run = json.loads((store.parent / kind / 'runs' / (rid + '.json')).read_text())
     steps = json.loads(run['notes'][0]['text'])
+elif os.environ['SOLACE_TASK'] == 'system_review':
+    # A system review's first note is Solace's own, so the test leaves the steps in a file.
+    steps = json.loads((store.parent / 'review-steps.json').read_text())
 else:
     task = json.loads((store / (os.environ['SOLACE_TASK'] + '.json')).read_text())
     steps = json.loads(task['body'])
 root = Path('.solace')
 (root / (rid + '.prompt')).write_text(prompt)
+if os.environ['SOLACE_TASK'] in ('strategy', 'design'):
+    # One line for each agent the run was given, with the saved run as it found it.
+    with (root / (rid + '.agents')).open('a') as f:
+        f.write(json.dumps({'session': os.environ['SOLACE_SESSION'], 'prompt': prompt, 'run': run}) + '\n')
 # Written whole, then renamed, so a test's tearDown never reads it half-written.
 (root / (rid + '.pid.tmp')).write_text(str(os.getpid()))
 (root / (rid + '.pid.tmp')).replace(root / (rid + '.pid'))
@@ -93,6 +107,10 @@ for i, step in enumerate(steps):
         continue
     if 'sleep' in step:
         time.sleep(step['sleep'])
+        continue
+    if 'event' in step:
+        # A line of the agent's own log, as the test gives it.
+        print(json.dumps(step['event']), flush=True)
         continue
     if 'until' in step:
         # Pauses until the test writes this file under `.solace`, so a test can act between two steps however slowly.

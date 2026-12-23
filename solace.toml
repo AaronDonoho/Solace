@@ -16,6 +16,14 @@ unwatched = ["bench/results/"]
 # Remakes the pages' bundle, solace-cli/frontend/priv/app.js, through the frontend's one bundle script, which also writes its fingerprint.
 bundle = { run = ["sh", "-c", "cd solace-cli/frontend && bun bundle.mjs"], timeout = 600 }
 
+# D-266 point 7: an Error Logs review of Solace reads every workspace's entries on this computer.
+[error_log]
+review_all_workspaces = true
+
+# D-270: this is Solace's own project, so its System Review page offers the Usage review.
+[usage]
+review = true
+
 [releases]
 output = "build-output"
 read_only = true

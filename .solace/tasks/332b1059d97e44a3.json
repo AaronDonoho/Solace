@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\n`run js_tests` in `solace-cli/board` fails every time (6 of 6 runs on 0.2.13) in `a startup-sized task replay catches up well under 50ms` (`test/api.test.mjs`). Applying 878 tasks when the board opens took 60 to 82 ms in one uninterrupted step; the limit is 50 ms.\n\nNot known yet: whether the board became slower or this computer is slower than the one the limit was measured on.\n\n## Wanted\nFind which it is. If the board can reasonably meet the limit, make it. Don't raise the limit without a measured reason, stated in the summary.\n\n## Where to look\n`solace_board.update` (`CaughtUp`), `solace_board.settle`, `solace_board.live`, `solace_board.hand`. The strategy page's similar measurement works in several short turns (longest 14 ms).\n\n## Done when\n- `run js_tests` in `solace-cli/board` passes this test five times in a row.\n- The summary gives the time before and after, and the cause.\n- `test --all` in `solace-cli/board` passes.",
+  "closedTime": 1798004676,
+  "column": "complete",
+  "createdTime": 1798001473,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-cli/board",
+  "id": "332b1059d97e44a3",
+  "links": [],
+  "milestone": null,
+  "rank": 183.0,
+  "scope": [
+    "solace-cli/board"
+  ],
+  "title": "Board start-up takes longer than its 50 ms test limit"
+}

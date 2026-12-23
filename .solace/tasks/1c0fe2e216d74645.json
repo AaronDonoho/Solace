@@ -1,8 +1,8 @@
 {
   "archivedTime": null,
   "body": "Minor, non-blocking findings from reviews, one note each, filed when the reviewed task was completed.",
-  "closedTime": null,
-  "column": "planning",
+  "closedTime": 1797998684,
+  "column": "cancelled",
   "createdTime": 1795211259,
   "dependsOn": [],
   "feature": null,

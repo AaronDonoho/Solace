@@ -445,3 +445,190 @@ fn a_review_that_fails_to_start_is_not_retried() {
     let saved = list(&root).unwrap();
     assert_eq!((saved[0]["next"].clone(), saved[0]["last"].clone()), (json!(at("2026-11-24 09:00")), json!(at("2026-11-23 09:00"))));
 }
+
+/// A review that can't start is printed and logged with why it failed.
+#[test]
+fn a_review_that_fails_to_start_is_logged_with_its_cause() {
+    let root = crate::testing::Scratch::new();
+    let daily = schedule("a", &json!({"kinds": ["security"], "repeat": "daily", "time": "09:00"}), at("2026-11-23 08:00"), &Utc).unwrap();
+    save(&root, &[daily]).unwrap();
+    let mut failing = |_: &[String]| -> Result<Value, Failure> { Err(Failure("E7001 no reviewer model is set up".into(), 1)) };
+    let dir = root.join("log");
+    crate::error_log::with_log(&dir, || start_due(&root, at("2026-11-23 09:00"), &Utc, &mut failing)).unwrap();
+    let text = std::fs::read_to_string(dir.join("error.jsonl")).unwrap();
+    let found: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(found.len(), 1, "{text}");
+    assert_eq!(
+        (found[0]["function"].clone(), found[0]["message"].clone(), found[0]["cause"].clone()),
+        (json!("review_schedules.start_due"), json!("scheduled system review \"a\""), json!("E7001 no reviewer model is set up"))
+    );
+}
+
+#[test]
+fn an_error_log_that_cannot_be_written_changes_nothing_for_the_schedules() {
+    let root = crate::testing::Scratch::new().with(&[("blocked", "")]);
+    let daily = schedule("a", &json!({"kinds": ["security"], "repeat": "daily", "time": "09:00"}), at("2026-11-23 08:00"), &Utc).unwrap();
+    save(&root, &[daily]).unwrap();
+    let mut failing = |_: &[String]| -> Result<Value, Failure> { Err(Failure("E7001 no reviewer model is set up".into(), 1)) };
+    crate::error_log::with_log(&root.join("blocked/log"), || start_due(&root, at("2026-11-23 09:00"), &Utc, &mut failing)).unwrap();
+    let saved = list(&root).unwrap();
+    assert_eq!((saved[0]["next"].clone(), saved[0]["last"].clone()), (json!(at("2026-11-24 09:00")), json!(at("2026-11-23 09:00"))));
+    assert_eq!(std::fs::read_to_string(root.join("blocked")).unwrap(), "");
+}
+
+#[test]
+fn an_error_logs_review_is_scheduled_through_its_route_and_starts_when_due() {
+    let root = crate::testing::Scratch::new();
+    let daily = json!({"kinds": ["error-logs"], "repeat": "daily", "time": "09:00"});
+    let added = board(&root).projects_api("POST", "/system-reviews/schedules", &daily).unwrap();
+    assert_eq!(added[0]["kinds"], json!(["error-logs"]));
+    let mut started: Vec<Vec<String>> = vec![];
+    let mut start = |kinds: &[String]| {
+        started.push(kinds.to_vec());
+        Ok(json!({}))
+    };
+    start_due(&root, added[0]["next"].as_u64().unwrap(), &Utc, &mut start).unwrap();
+    assert_eq!(started, [vec!["error-logs"]]);
+}
+
+#[test]
+fn reviews_due_while_another_runs_start_in_turn_once_it_ends() {
+    let root = crate::testing::Scratch::new();
+    let daily = |id: &str, kind: &str| {
+        schedule(id, &json!({"kinds": [kind], "repeat": "daily", "time": "09:00"}), at("2026-11-23 08:00"), &Utc).unwrap()
+    };
+    save(&root, &[daily("a", "security"), daily("b", "code-quality")]).unwrap();
+    crate::testing::open_review(&root, "by-hand");
+    let started: std::cell::RefCell<Vec<String>> = Default::default();
+    let mut start = |kinds: &[String]| {
+        crate::testing::open_review(&root, &kinds[0]);
+        started.borrow_mut().push(kinds[0].clone());
+        Ok(json!({}))
+    };
+    start_due(&root, at("2026-11-23 09:00"), &Utc, &mut start).unwrap();
+    assert!(started.borrow().is_empty());
+    crate::testing::fail_review(&root, "by-hand", "task timeout");
+    start_due(&root, at("2026-11-23 09:45"), &Utc, &mut start).unwrap();
+    start_due(&root, at("2026-11-23 09:46"), &Utc, &mut start).unwrap();
+    assert_eq!(*started.borrow(), ["security"]);
+    crate::testing::fail_review(&root, "security", "task timeout");
+    start_due(&root, at("2026-11-23 10:15"), &Utc, &mut start).unwrap();
+    crate::testing::fail_review(&root, "code-quality", "task timeout");
+    start_due(&root, at("2026-11-23 10:45"), &Utc, &mut start).unwrap();
+    assert_eq!(*started.borrow(), ["security", "code-quality"]);
+    assert_eq!(missed_reviews(&root), json!([]));
+}
+
+#[test]
+fn a_review_started_by_hand_first_leaves_the_due_one_waiting() {
+    let root = crate::testing::Scratch::new();
+    let daily = schedule("a", &json!({"kinds": ["security"], "repeat": "daily", "time": "09:00"}), at("2026-11-23 08:00"), &Utc).unwrap();
+    save(&root, &[daily]).unwrap();
+    let mut beaten = |_: &[String]| {
+        crate::testing::open_review(&root, "by-hand");
+        Err(Failure(crate::system_reviews::ALREADY_RUNNING.into(), 1))
+    };
+    start_due(&root, at("2026-11-23 09:00"), &Utc, &mut beaten).unwrap();
+    assert_eq!(missed_reviews(&root), json!([]));
+    crate::testing::fail_review(&root, "by-hand", "task timeout");
+    let mut started = 0;
+    let mut start = |_: &[String]| {
+        started += 1;
+        Ok(json!({}))
+    };
+    start_due(&root, at("2026-11-23 09:30"), &Utc, &mut start).unwrap();
+    assert_eq!(started, 1);
+}
+
+#[test]
+fn a_waiting_review_missed_again_while_closed_becomes_one_notice() {
+    let root = crate::testing::Scratch::new();
+    let daily = schedule("a", &json!({"kinds": ["security"], "repeat": "daily", "time": "09:00"}), at("2026-11-23 08:00"), &Utc).unwrap();
+    save(&root, &[daily]).unwrap();
+    crate::testing::open_review(&root, "by-hand");
+    let mut started = 0;
+    let mut start = |_: &[String]| {
+        started += 1;
+        Ok(json!({}))
+    };
+    start_due(&root, at("2026-11-23 09:00"), &Utc, &mut start).unwrap();
+    crate::testing::fail_review(&root, "by-hand", "task timeout");
+    start_due(&root, at("2026-11-25 12:00"), &Utc, &mut start).unwrap();
+    assert_eq!(started, 0);
+    assert_eq!(missed_reviews(&root)[0]["due"], json!(at("2026-11-25 09:00")));
+}
+
+#[test]
+fn a_changed_schedule_keeps_its_waiting_review() {
+    let root = crate::testing::Scratch::new();
+    let board = board(&root);
+    let daily = json!({"kinds": ["security"], "repeat": "daily", "time": "09:00"});
+    let added = board.projects_api("POST", "/system-reviews/schedules", &daily).unwrap();
+    let (id, due) = (added[0]["id"].as_str().unwrap(), added[0]["next"].as_u64().unwrap());
+    crate::testing::open_review(&root, "by-hand");
+    let mut started = 0;
+    let mut start = |_: &[String]| {
+        started += 1;
+        Ok(json!({}))
+    };
+    start_due(&root, due, &chrono::Local, &mut start).unwrap();
+    let weekly = json!({"kinds": ["security"], "repeat": "weekly", "weekday": 2, "time": "09:00"});
+    let changed = board.projects_api("PUT", &format!("/system-reviews/schedules/{id}"), &weekly).unwrap();
+    assert_eq!(changed[0]["waiting"], json!(due));
+    crate::testing::fail_review(&root, "by-hand", "task timeout");
+    start_due(&root, crate::now(), &chrono::Local, &mut start).unwrap();
+    assert_eq!(started, 1);
+}
+
+#[test]
+fn a_usage_review_is_scheduled_through_its_route_and_starts_when_due() {
+    let root = crate::testing::Scratch::new().with(&[("solace.toml", "[usage]\nreview = true\n")]);
+    let daily = json!({"kinds": ["usage", "usage"], "repeat": "daily", "time": "09:00"});
+    let added = board(&root).projects_api("POST", "/system-reviews/schedules", &daily).unwrap();
+    assert_eq!(added[0]["kinds"], json!(["usage"]));
+    let mut started: Vec<Vec<String>> = vec![];
+    let mut start = |kinds: &[String]| {
+        started.push(kinds.to_vec());
+        Ok(json!({}))
+    };
+    start_due(&root, added[0]["next"].as_u64().unwrap(), &Utc, &mut start).unwrap();
+    assert_eq!(started, [vec!["usage"]]);
+}
+
+#[test]
+fn a_review_that_cannot_start_is_listed_as_missed_with_its_reason() {
+    let root = crate::testing::Scratch::new();
+    let daily = json!({"kinds": ["security"], "repeat": "daily", "time": "09:00"});
+    save(&root, &[schedule("a", &daily, at("2026-11-23 08:00"), &Utc).unwrap()]).unwrap();
+    let mut tries = 0;
+    let mut failing = |_: &[String]| {
+        tries += 1;
+        Err(Failure("E7001 a model is required".into(), 1))
+    };
+    start_due(&root, at("2026-11-23 09:00"), &Utc, &mut failing).unwrap();
+    start_due(&root, at("2026-11-23 09:01"), &Utc, &mut failing).unwrap();
+    assert_eq!(tries, 1);
+    let board = board(&root);
+    let listed = || board.projects_api("GET", "/system-reviews/missed", &json!(null)).unwrap();
+    let notice = json!([{
+        "schedule": "a", "kinds": ["security"], "repeat": "daily", "due": at("2026-11-23 09:00"), "read": false,
+        "reason": "E7001 a model is required"
+    }]);
+    assert_eq!(listed(), notice);
+    board.projects_api("PUT", "/system-reviews/schedules/a", &daily).unwrap();
+    assert_eq!(listed(), notice);
+    assert_eq!(board.projects_api("POST", "/system-reviews/missed/a/skip", &json!({})).unwrap(), json!([]));
+    assert!(list(&root).unwrap()[0].get("missed_reason").is_none());
+}
+
+#[test]
+fn a_later_review_missed_while_closed_drops_the_reason_of_a_failed_start() {
+    let root = crate::testing::Scratch::new();
+    let daily = schedule("a", &json!({"kinds": ["security"], "repeat": "daily", "time": "09:00"}), at("2026-11-23 08:00"), &Utc).unwrap();
+    save(&root, &[daily]).unwrap();
+    let mut failing = |_: &[String]| Err(Failure("E7001 a model is required".into(), 1));
+    start_due(&root, at("2026-11-23 09:00"), &Utc, &mut failing).unwrap();
+    start_due(&root, at("2026-11-24 12:00"), &Utc, &mut failing).unwrap();
+    let listed = board(&root).projects_api("GET", "/system-reviews/missed", &json!(null)).unwrap();
+    assert_eq!(listed, json!([{"schedule": "a", "kinds": ["security"], "repeat": "daily", "due": at("2026-11-24 09:00"), "read": false}]));
+}

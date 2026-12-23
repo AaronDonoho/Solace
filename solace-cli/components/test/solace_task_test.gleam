@@ -4874,3 +4874,42 @@ pub fn a_complete_task_links_the_task_it_blocked_test() {
   assert string.contains(page, "href=\"/task/b1\"")
   assert string.contains(page, ">Login</a> (Backlog, unfinished)")
 }
+
+/// A decision's change names its number, without a link, and shows its current
+/// and proposed title and text; a new decision shows as a create.
+pub fn proposal_decision_test() {
+  let show = fn(json_text) {
+    let assert Ok(p) = json.parse(json_text, task.proposal_decoder())
+    task.proposal_view(
+      "",
+      p,
+      ["Approve", "Reject"],
+      "",
+      fn(_, _) { "" },
+      False,
+      fn(o) { o },
+    )
+    |> element.to_string
+  }
+  let changed =
+    show(
+      "{\"kind\":\"decision\",\"id\":\"D-12\",\"edit\":12,\"base\":\"## D-12 One\\nDo it.\\nWhy: x.\",\"fields\":{\"title\":\"Better\",\"body\":\"Do more.\\nWhy: x.\"},\"before\":{\"title\":\"One\",\"body\":\"Do it.\\nWhy: x.\"}}",
+    )
+  between(changed, "<h4>", "</h4>") |> should.equal("Change decision D-12")
+  between(changed, "<dt>title</dt><dd>", "</dd>")
+  |> should.equal("One → Better")
+  changed
+  |> string.contains(
+    "<p class=\"old-value\">Do it.</p>"
+    <> "<p class=\"new-value\">Do more.</p>"
+    <> "<p class=\"context\">Why: x.</p>",
+  )
+  |> should.be_true
+  let created =
+    show(
+      "{\"kind\":\"decision\",\"edit\":null,\"base\":null,\"fields\":{\"title\":\"Toolchain\",\"body\":\"Use Rust.\"}}",
+    )
+  between(created, "<h4>", "</h4>")
+  |> should.equal("Create decision<em> Toolchain</em>")
+  created |> string.contains("<p>Use Rust.</p>") |> should.be_true
+}

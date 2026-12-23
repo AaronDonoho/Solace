@@ -29,6 +29,7 @@ use crate::board::setup::stored;
 use crate::board::task_model::task_path;
 use crate::board::task_model::task_dir;
 use crate::board::task_model::task;
+use crate::board::task_model::task_and_run;
 use crate::board::task_model::read_task;
 use crate::board::task_model::flow;
 use crate::board::task_model::note;
@@ -50,6 +51,9 @@ use crate::lockdown;
 use crate::jsonx;
 use std::os::unix::process::CommandExt;
 use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use crate::board::briefs::task_drafts;
 use crate::board::reviews::review_message;
 use crate::unique_id;
@@ -74,55 +78,7 @@ pub(crate) fn after(root: &Path, t: &Value, after: After) {
 }
 
 pub(super) fn start(root: PathBuf, t: Value, rid: String, m: Value) {
-    std::thread::spawn(move || {
-        let tid = t["id"].as_str().unwrap();
-        let result = (|| {
-            // A follow-up may be queued while the previous agent is exiting.
-            // Never open one provider conversation in two processes.
-            let _guard = conversation_lock(&root, tid)?;
-            let t = task(&root, tid)?;
-            if t["runs"].as_array().unwrap().iter().any(|r| r["id"] == rid && r["kind"] == "review") {
-                write_review_checkpoint(&root, &t, &rid)?;
-            }
-            let mut result = agent_process(&root, &t, &rid, &m, true, false);
-            let mut retried = false;
-            let result = loop {
-                match result {
-                    Err(Failure(_, SESSION_GONE)) => {
-                        result = agent_process(&root, &task(&root, tid)?, &rid, &m, false, false);
-                    }
-                    // A clean run that never called Solace gets one fresh agent, never a resume.
-                    Err(Failure(_, NO_TOOL)) if !retried => {
-                        retried = true;
-                        result = agent_process(&root, &task(&root, tid)?, &rid, &m, false, true);
-                    }
-                    // A discussion agent that exited after replying gets a fresh agent,
-                    // briefed with every note, at the human's next note.
-                    Err(Failure(_, REPLIED)) => {
-                        wait_discussion(&open(&root)?, tid, &rid, None)?;
-                        result = agent_process(&root, &task(&root, tid)?, &rid, &m, false, false);
-                    }
-                    other => break other,
-                }
-            };
-            let current = task(&root, tid)?;
-            if t["runs"].as_array().unwrap().iter().any(|r| r["id"] == rid && matches!(r["kind"].as_str(), Some("review" | "discuss")))
-                || m["run"].is_array()
-            {
-                let dir = conversation_dir(&root, tid, &rid)?;
-                if dir.exists() {
-                    fs::remove_dir_all(dir)?;
-                }
-            }
-            if crate::board::task_model::column(&flow(&root)?, &current)["final"] == true {
-                clean_conversation(&root, tid)?;
-            }
-            result
-        })();
-        if let Err(e) = result {
-            let _ = finish(&root, tid, &rid, Some(&e.0));
-        }
-    });
+    std::thread::spawn(move || run_agents(&root, &t, &rid, &m));
 }
 
 fn conversation_lock(root: &Path, tid: &str) -> Result<fs::File, Failure> {
@@ -144,7 +100,7 @@ fn clean_conversation(root: &Path, tid: &str) -> Result<(), Failure> {
     if let Some(home) = t["conversation"]["home"].as_str() {
         let p = conversation_dir(root, tid, home)?;
         if p.exists() {
-            fs::remove_dir_all(p)?;
+            crate::board::claude_sign_in::remove_run_folder(&p, Some(tid), home)?;
         }
     }
     drafts::clear(&s, tid)?;
@@ -213,7 +169,7 @@ fn agent_process(root: &Path, t: &Value, rid: &str, m: &Value, allow_resume: boo
     {
         let old = conversation_dir(root, tid, old)?;
         if old != dir && old.exists() {
-            fs::remove_dir_all(old)?;
+            crate::board::claude_sign_in::remove_run_folder(&old, Some(tid), rid)?;
         }
     }
     // A run starts in the project of its task holding the most symbols the
@@ -238,9 +194,14 @@ fn agent_process(root: &Path, t: &Value, rid: &str, m: &Value, allow_resume: boo
             Ok(())
         })?;
     }
-    let mut child = spawn_agent(&at, &dir, &log, m, &prompt, &images, resume.as_deref(), persistent, [tid, rid], timeout)?;
+    crate::board::run_log::started(Some(tid), run);
+    let mut child = spawn_agent(&at, &dir, &log, m, &prompt, &images, resume.as_deref(), persistent, [tid, rid, rid], timeout)?;
     let supervised =
         supervise(Watch::Task(root, tid), rid, &mut child, &log, m, resume.is_some(), retried, Duration::from_secs(timeout), GRACEFUL_EXIT);
+    // An agent whose session was gone made no model call.
+    if !matches!(supervised, Err(Failure(_, SESSION_GONE))) {
+        crate::board::tokens::agent_ended(&log, agent_of(m), Some(&dir), resume.is_some());
+    }
     let (started, outcome) = run_state(root, tid, rid);
     // A discussion agent that replied in plain text took its turn: its reply
     // answers like a finished run, so it clears a mark the same way.
@@ -249,8 +210,13 @@ fn agent_process(root: &Path, t: &Value, rid: &str, m: &Value, allow_resume: boo
         _ => outcome,
     };
     crate::board::agents::after_run(m, &log, started, outcome.as_deref());
+    if let Ok((t, i)) = task_and_run(root, tid, rid)
+        && t["runs"][i]["state"] == "ended"
+    {
+        crate::board::run_log::ended(Some(tid), &t["runs"][i]);
+    }
     if !(author && persistent) && matches!(supervised, Err(Failure(_, REPLIED))) && dir.exists() {
-        fs::remove_dir_all(&dir)?;
+        crate::board::claude_sign_in::remove_run_folder(&dir, Some(tid), rid)?;
     }
     let forced = supervised?;
     if author && persistent {
@@ -272,12 +238,12 @@ fn agent_process(root: &Path, t: &Value, rid: &str, m: &Value, allow_resume: boo
             Ok(())
         })?;
     } else {
-        fs::remove_dir_all(&dir)?;
+        crate::board::claude_sign_in::remove_run_folder(&dir, Some(tid), rid)?;
     }
     Ok(())
 }
 
-fn agent_of(m: &Value) -> &str {
+pub(crate) fn agent_of(m: &Value) -> &str {
     m["agent"].as_str().unwrap_or("codex")
 }
 
@@ -344,7 +310,8 @@ pub(crate) fn run_project(previous: &Value, resume: bool, home: &Path, t: &Value
 
 /// Starts model `m`'s agent with its settings in `dir`, its output in `log`
 /// and `prompt` (with `images`) on stdin: the launch every run shares, a
-/// task's or a strategy run's. `ids` are its `SOLACE_TASK` and `SOLACE_RUN`.
+/// task's or a strategy run's. `ids` are its `SOLACE_TASK`, `SOLACE_RUN` and
+/// `SOLACE_SESSION`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_agent(
     root: &Path,
@@ -355,7 +322,7 @@ pub(crate) fn spawn_agent(
     images: &[PathBuf],
     resume: Option<&str>,
     persistent: bool,
-    ids: [&str; 2],
+    ids: [&str; 3],
     timeout: u64,
 ) -> Result<std::process::Child, Failure> {
     let custom = m["run"].as_array();
@@ -438,14 +405,8 @@ pub(crate) fn spawn_agent(
         }
     }
     if agent == "claude" && native {
-        let auth = claude_home().join(".credentials.json");
-        // A token refresh replaces the symlink with a private copy whose rotated
-        // token goes stale; relink so every launch uses the real sign-in.
-        let link = dir.join(".credentials.json");
-        if auth.exists() && !fs::read_link(&link).is_ok_and(|t| t == auth) {
-            let _ = fs::remove_file(&link);
-            std::os::unix::fs::symlink(auth, link)?;
-        }
+        let task = task_ids(Some(ids[0].into()), Some(ids[1].into())).map(|(task, _)| task);
+        crate::board::claude_sign_in::link(dir, task.as_deref(), ids[1])?;
     }
     let file = fs::File::create(log)?;
     let mut cmd = Command::new(&argv[0]);
@@ -460,7 +421,7 @@ pub(crate) fn spawn_agent(
     }
     if agent == "claude" && custom.is_none() {
         if persistent {
-            cmd.env("CLAUDE_CONFIG_DIR", dir);
+            cmd.env("CLAUDE_CONFIG_DIR", dir).env(crate::board::claude_sign_in::STORE, crate::board::claude_sign_in::store());
         }
         if let Some(e) = m.get("endpoint") {
             cmd.env("ANTHROPIC_BASE_URL", e["base_url"].as_str().unwrap_or(""));
@@ -476,7 +437,7 @@ pub(crate) fn spawn_agent(
     }
     cmd.env("SOLACE_TASK", ids[0])
         .env("SOLACE_RUN", ids[1])
-        .env("SOLACE_SESSION", ids[1])
+        .env("SOLACE_SESSION", ids[2])
         .env("SOLACE_BIN", &binary)
         .env("SOLACE_LAUNCH_TIMEOUT_SECS", timeout.to_string());
     let mut child = cmd.spawn().map_err(|e| match e.kind() {
@@ -506,7 +467,8 @@ pub(crate) const GRACEFUL_EXIT: Duration = Duration::from_secs(30);
 
 /// Watches a launched agent until it exits or is killed, and says whether it
 /// was killed. Running time (not paused time) past `timeout` ends the run; a
-/// run that finished gets `grace` to exit; any other ended run is killed.
+/// run that finished gets `grace` to exit; any other ended run is killed, and
+/// so is an agent that can no longer be watched.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn supervise(
     watch: Watch,
@@ -522,9 +484,14 @@ pub(crate) fn supervise(
     let mut elapsed = Duration::ZERO;
     let mut last = Instant::now();
     let mut ending = None;
+    let mut plan_usage = crate::board::plan_usage::LogReader::new(m, log);
     loop {
         std::thread::sleep(Duration::from_millis(50));
-        let (run, paused) = watch.run(rid)?;
+        let seen = watch.run(rid).and_then(|seen| Ok((seen, child.try_wait()?)));
+        let ((run, paused), exited) = seen.inspect_err(|_| lockdown::kill_group(child))?;
+        if let Some(reader) = &mut plan_usage {
+            reader.read();
+        }
         let r = &run;
         if r["state"] == "running" && !paused {
             elapsed += last.elapsed();
@@ -535,7 +502,7 @@ pub(crate) fn supervise(
         if ended && matches!(r["outcome"].as_str(), Some("finished" | "reported" | "reviewed" | "discussed" | "planned")) {
             ending.get_or_insert_with(Instant::now);
         }
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = exited {
             // A finish the agent made just before exiting is newer than `run`.
             let (run, _) = watch.run(rid)?;
             if run["state"] != "ended" {
@@ -546,7 +513,8 @@ pub(crate) fn supervise(
         if expired || (ended && ending.is_none()) || ending.is_some_and(|at| at.elapsed() >= grace) {
             lockdown::kill_group(child);
             if expired {
-                watch.fail(rid, "task timeout")?;
+                let failure = crate::board::run_log::RunFailure::Agent { kind: crate::board::run_log::TIMEOUT, exit: None };
+                watch.fail(rid, "task timeout", failure)?;
             }
             return Ok(true);
         }
@@ -561,58 +529,77 @@ pub(crate) enum Watch<'a> {
 }
 
 impl Watch<'_> {
-    /// The run as it is now, and whether its task is paused.
+    /// The run as it is now, and whether its task is paused. A record that can't
+    /// be read is tried again for a short time.
     fn run(&self, rid: &str) -> Result<(Value, bool), Failure> {
         match self {
             Watch::Task(root, tid) => {
-                let t = task(root, tid)?;
-                let i = run_at(&t, rid)?;
+                let (t, i) = task_and_run(root, tid, rid)?;
                 Ok((t["runs"][i].clone(), !t["paused_from"].is_null()))
             }
-            Watch::Strategy(top) => match tasks::strategy_run(top, rid) {
-                Some(run) => Ok((run, false)),
-                None => err("E7023", format!("unknown strategy run {rid}: {}", tasks::strategy::unknown_run_reason(top, rid))),
-            },
+            Watch::Strategy(top) => Ok((tasks::strategy::read_run_with_retry(top, rid, "strategy run")?, false)),
         }
     }
     /// Records a plain-text reply as the agent's note; the run waits for the human.
     fn reply(&self, rid: &str, reply: String) -> Result<(), Failure> {
-        let rid = rid.to_string();
-        match self {
-            Watch::Task(root, tid) => tasks::update(root, tid, move |t| {
-                let i = run_at(t, &rid)?;
-                if t["runs"][i]["state"] != "ended" {
-                    note(t, "agent", Some(&rid), &reply);
-                    t["runs"][i]["state"] = json!("waiting");
-                    hold(t, crate::board::task_model::DISCUSSION_WAITING);
-                }
-                Ok(())
-            }),
-            Watch::Strategy(top) => tasks::update_run(top, &rid.clone(), move |r| {
-                if r["state"] != "ended" {
-                    note(r, "agent", Some(&rid), &reply);
-                    r["state"] = json!("waiting");
-                }
-                Ok(())
-            }),
-        }
-    }
-    /// Ends the run as failed, saying why. A strategy run ends `stopped`, with
-    /// its notes as one transcript note.
-    pub(crate) fn fail(&self, rid: &str, message: &str) -> Result<(), Failure> {
-        match self {
-            Watch::Task(root, tid) => finish(root, tid, rid, Some(message)),
-            Watch::Strategy(top) => {
-                let (rid, message) = (rid.to_string(), message.to_string());
-                tasks::update_run(top, &rid.clone(), move |r| {
-                    if r["state"] != "ended" {
-                        note(r, "solace", Some(&rid), &message);
-                        tasks::end_strategy(r, "stopped");
+        // Once the record was read, a failed save may still have reached the
+        // file, so trying again could add the reply twice.
+        let was_read = Arc::new(AtomicBool::new(false));
+        jsonx::retry_read(|| {
+            let (rid, reply, reached) = (rid.to_string(), reply.clone(), was_read.clone());
+            let saved = match self {
+                Watch::Task(root, tid) => tasks::update(root, tid, move |t| {
+                    let i = run_at(t, &rid)?;
+                    reached.store(true, Ordering::SeqCst);
+                    if t["runs"][i]["state"] != "ended" {
+                        note(t, "agent", Some(&rid), &reply);
+                        t["runs"][i]["state"] = json!("waiting");
+                        hold(t, crate::board::task_model::DISCUSSION_WAITING);
                     }
                     Ok(())
+                }),
+                Watch::Strategy(top) => tasks::update_run(top, &rid.clone(), move |r| {
+                    reached.store(true, Ordering::SeqCst);
+                    if r["state"] != "ended" {
+                        note(r, "agent", Some(&rid), &reply);
+                        r["state"] = json!("waiting");
+                    }
+                    Ok(())
+                }),
+            };
+            if was_read.load(Ordering::SeqCst) { Ok(saved) } else { saved.map(Ok) }
+        })?
+    }
+    /// Ends the run as failed, saying why. A system review ends `failed` and
+    /// another workspace run `stopped`, each with its notes as one transcript
+    /// note. An ended run is left alone, so a failed
+    /// try is safe to repeat. The run that ends, or can't be read, is logged once.
+    pub(crate) fn fail(&self, rid: &str, message: &str, failure: crate::board::run_log::RunFailure) -> Result<(), Failure> {
+        use crate::board::run_log;
+        let ended = jsonx::retry_read(|| match self {
+            Watch::Task(root, tid) => finish(root, tid, rid, Some(message)),
+            Watch::Strategy(top) => {
+                let message = message.to_string();
+                tasks::update_run(top, rid, move |r| {
+                    if r["state"] == "ended" {
+                        return Ok(None);
+                    }
+                    let outcome = if r["kind"] == crate::board::roles::SYSTEM_REVIEW_RUN { "failed" } else { "stopped" };
+                    tasks::strategy::end_unfinished(r, outcome, &message);
+                    Ok(Some(r.clone()))
                 })
             }
+        });
+        let task = match self {
+            Watch::Task(_, tid) => Some(*tid),
+            Watch::Strategy(_) => None,
+        };
+        match &ended {
+            Ok(Some(run)) => run_log::failed(task, run, &failure, message),
+            Err(_) => run_log::failed_unread(task, rid, &failure, message),
+            Ok(None) => {}
         }
+        ended.map(drop)
     }
 }
 
@@ -761,16 +748,16 @@ pub fn transcript(log: &Path) -> Vec<Value> {
             ("item.completed", "web_search") => out.push(json!({"kind":"tool","title":format!("web search {}", item["query"].as_str().unwrap_or("")),"input":"","output":"","status":"ok"})),
             ("item.completed", "error") => out.push(codex_error_entry(&item["message"])),
             ("turn.completed", _) => {
-                let u = &e["usage"];
-                let input = u["input_tokens"].as_u64().unwrap_or(0);
-                let cached = u["cached_input_tokens"].as_u64();
-                let cache = cached
+                let used = crate::board::tokens::codex(&e["usage"]);
+                let input = used.input.unwrap_or(0);
+                let cache = used
+                    .cache_read
                     .map(|n| {
                         let ratio = cache_ratio(Some(n), input).map(|r| format!(", {r}")).unwrap_or_default();
                         format!(" ({n} cached{ratio})")
                     })
                     .unwrap_or_default();
-                usage = Some(format!("{input} input tokens{cache}, {} output tokens", u["output_tokens"]));
+                usage = Some(format!("{input} input tokens{cache}, {} output tokens", used.output.unwrap_or(0)));
             }
             ("error", _) => out.push(codex_error_entry(&e["message"])),
             ("turn.failed", _) => out.push(json!({"kind":"error","text":e["error"]["message"],"fatal":true})),
@@ -810,24 +797,20 @@ pub fn transcript(log: &Path) -> Vec<Value> {
             ("result", _) => {
                 let u = &e["usage"];
                 let last = context.map(|c| format!("; last context {c} tokens")).unwrap_or_default();
-                let n = |k: &str| u[k].as_u64().unwrap_or(0);
-                let input = context_tokens(u);
-                let cached = u["cache_read_input_tokens"].as_u64();
-                let written = if u.get("cache_creation_input_tokens").is_some() {
-                    format!(", {} written to cache", n("cache_creation_input_tokens"))
-                } else {
-                    String::new()
-                };
-                let cache = match cached {
-                    Some(c) => {
+                let used = crate::board::tokens::claude(u);
+                let input = used.input.unwrap_or(0);
+                let written = used.cache_write.map(|n| format!("{n} written to cache"));
+                let cache = match (used.cache_read, written) {
+                    (Some(c), written) => {
+                        let written = written.map(|w| format!(", {w}")).unwrap_or_default();
                         let ratio = cache_ratio(Some(c), input).map(|r| format!(", {r}")).unwrap_or_default();
                         format!(" ({c} read from cache{written}{ratio})")
                     }
-                    None if written.is_empty() => String::new(),
-                    None => format!(" ({} written to cache)", n("cache_creation_input_tokens")),
+                    (None, Some(written)) => format!(" ({written})"),
+                    (None, None) => String::new(),
                 };
                 if u.as_object().map_or(false, |o| !o.is_empty()) {
-                    usage = Some(format!("{input} input tokens{cache}, {} output tokens{last}", n("output_tokens")));
+                    usage = Some(format!("{input} input tokens{cache}, {} output tokens{last}", used.output.unwrap_or(0)));
                     output.clear();
                 }
                 if e["is_error"] == true {
@@ -856,7 +839,7 @@ pub fn transcript(log: &Path) -> Vec<Value> {
 
 /// Tokens an API call sent. Anthropic counts cached input separately and always
 /// reports cache creation; endpoints that omit it (LM Studio) include cache in `input_tokens`.
-fn context_tokens(u: &Value) -> u64 {
+pub(crate) fn context_tokens(u: &Value) -> u64 {
     let n = |k: &str| u[k].as_u64().unwrap_or(0);
     if u.get("cache_creation_input_tokens").is_some() {
         n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens")
@@ -865,14 +848,14 @@ fn context_tokens(u: &Value) -> u64 {
     }
 }
 
-fn finish(root: &Path, tid: &str, rid: &str, failure: Option<&str>) -> Result<(), Failure> {
+fn finish(root: &Path, tid: &str, rid: &str, failure: Option<&str>) -> Result<Option<Value>, Failure> {
     let w = flow(root)?;
     let (rid, failure) = (rid.to_string(), failure.map(String::from));
     tasks::update(root, tid, move |t| {
         let i = run_at(t, &rid)?;
         let r = &mut t["runs"][i];
         if r["state"] == "ended" {
-            return Ok(());
+            return Ok(None);
         }
         end_run(r, failure.as_deref().unwrap_or("finished"));
         // Only a failed work run moves the task; a failed review or investigation stays in its column.
@@ -887,7 +870,7 @@ fn finish(root: &Path, tid: &str, rid: &str, failure: Option<&str>) -> Result<()
                 flag(t, message);
             }
         }
-        Ok(())
+        Ok(Some(t["runs"][i].clone()))
     })
 }
 
@@ -905,6 +888,10 @@ fn write_review_checkpoint(root: &Path, t: &Value, rid: &str) -> Result<(), Fail
 fn handle_exit(watch: &Watch, rid: &str, context: RunContext<'_>, status: std::process::ExitStatus) -> Result<(), Failure> {
     let RunContext { run: r, log, model: m, resumed, retried } = context;
     let entries = transcript(log);
+    let agent_failure = |kind: Option<&'static str>| crate::board::run_log::RunFailure::Agent {
+        kind: kind.unwrap_or(if status.success() { crate::board::run_log::ENDED_EARLY } else { crate::board::run_log::EXITED }),
+        exit: status.code(),
+    };
     let blocked = has_blocking_agent_error(&entries);
     let raw = fs::read_to_string(log).unwrap_or_default().to_lowercase();
     // Retry only a failed session load, before any tool execution. Never retry quota or work failures.
@@ -925,18 +912,18 @@ fn handle_exit(watch: &Watch, rid: &str, context: RunContext<'_>, status: std::p
         return Err(Failure("discussion reply".into(), REPLIED));
     }
     if let Some(assessment) = recoverable_review(r, status.success(), &entries)
-        && record_review(watch, rid, &assessment)?
+        && jsonx::retry_read(|| record_review(watch, rid, &assessment))?
     {
         return Ok(());
     }
     if let Some(message) = crate::board::agents::stopped(m, &entries) {
-        return watch.fail(rid, &message);
+        return watch.fail(rid, &message, agent_failure(crate::board::agents::stop_kind(m, &entries)));
     }
     // A custom `run` command writes a log in its own format, so its tool
     // entries can't say whether the Solace tool was offered.
     if m["run"].is_null() && status.success() && !blocked && !called_solace(&entries) {
         if retried || matches!(watch, Watch::Strategy(..)) {
-            return watch.fail(rid, NO_TOOL_MESSAGE);
+            return watch.fail(rid, NO_TOOL_MESSAGE, agent_failure(Some(crate::board::run_log::NO_SOLACE_CALL)));
         }
         return Err(Failure("no Solace call; trying a fresh agent".into(), NO_TOOL));
     }
@@ -944,7 +931,7 @@ fn handle_exit(watch: &Watch, rid: &str, context: RunContext<'_>, status: std::p
     let said =
         if status.success() { last_words(&entries) } else { exit_error(&entries).map(str::to_string).or_else(|| last_words(&entries)) };
     let message = format!("{start} ({status}){}", said.map(|s| format!(":\n\n{s}")).unwrap_or_default());
-    watch.fail(rid, &message)
+    watch.fail(rid, &message, agent_failure(crate::board::agents::stop_kind(m, &entries)))
 }
 
 /// The run that exited, its transcript, and how it was launched.
@@ -1225,8 +1212,7 @@ pub(crate) fn wait_reply(s: &Store, tid: &str, rid: &str, limit: Duration) -> Ou
     let started = std::time::Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(50));
-        let t = task(&s.root, tid)?;
-        let i = run_at(&t, rid)?;
+        let (t, i) = task_and_run(&s.root, tid, rid)?;
         if t["runs"][i]["state"] == "ended" {
             return err("E7003", "run ended while waiting");
         }
@@ -1259,8 +1245,7 @@ fn wait_discussion(s: &Store, tid: &str, rid: &str, limit: Option<Duration>) -> 
         if limit.is_some_and(|limit| started.elapsed() > limit) {
             return Ok(crate::board::delivery::WAIT_AGAIN.into());
         }
-        let t = task(&s.root, tid)?;
-        let i = run_at(&t, rid)?;
+        let (t, i) = task_and_run(&s.root, tid, rid)?;
         if t["runs"][i]["state"] == "ended" {
             return Ok("The discussion has ended. Stop now, without further calls.\n".into());
         }
@@ -1616,17 +1601,23 @@ pub(crate) fn agent_guard_within(
     let started = std::time::Instant::now();
     let mut held = None;
     loop {
-        // A task file is replaced while the server saves it; a check that arrives
-        // in that moment waits for it rather than reporting it missing.
-        let (guard, t) = scope::retry_task(|| {
-            let guard = if a.first() == Some(&"task") {
-                vec![]
+        // A check that arrives while the task can't be read waits for it, without
+        // the locks, rather than reporting it missing. A failed lock isn't retried.
+        let (guard, t, i) = jsonx::retry_read(|| {
+            let locked = if a.first() == Some(&"task") {
+                Ok(vec![])
             } else {
-                scope::lock_all(&[root].iter().chain(also).map(|p| p.to_path_buf()).collect::<Vec<_>>())?
+                scope::lock_all(&[root].iter().chain(also).map(|p| p.to_path_buf()).collect::<Vec<_>>())
             };
-            Ok((guard, task(root, tid)?))
-        })?;
-        let r = &t["runs"][run_at(&t, rid)?];
+            let guard = match locked {
+                Ok(guard) => guard,
+                Err(e) => return Ok(Err(e)),
+            };
+            let t = task(root, tid)?;
+            let i = run_at(&t, rid)?;
+            Ok(Ok((guard, t, i)))
+        })??;
+        let r = &t["runs"][i];
         if r["state"] == "ended" {
             return err("E7003", "run ended");
         }
@@ -1708,4 +1699,80 @@ pub(crate) fn start_system_review(top: PathBuf, rid: String) {
 /// Waits until system review run `rid`'s agent may act, taking no project lock.
 pub(crate) fn system_review_guard(top: &Path, rid: &str, a: &[&str]) -> Result<(), Failure> {
     super::strategy::system_review_guard(top, rid, a)
+}
+
+/// The session this workspace run's agent was launched with; none outside one.
+pub(crate) fn agent_session() -> Option<String> {
+    workspace_context().then(|| env::var("SOLACE_SESSION").unwrap_or_default())
+}
+
+/// Refuses this process when workspace run `run` has gone to another agent
+/// since a server restart.
+pub(crate) fn refuse_replaced_agent(run: &Value) -> Result<(), Failure> {
+    match agent_session() {
+        Some(session) if !run["session"].is_null() && run["session"] != session => err(
+            "E7003",
+            "the Solace server restarted and this conversation is no longer yours; nothing was saved. Stop now, without further calls.",
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Runs task `t`'s run `rid` on model `m`, starting an agent for each of its
+/// turns, until it ends.
+pub(super) fn run_agents(root: &Path, t: &Value, rid: &str, m: &Value) {
+    let tid = t["id"].as_str().unwrap();
+    let result = (|| {
+        // A follow-up may be queued while the previous agent is exiting.
+        // Never open one provider conversation in two processes.
+        let _guard = conversation_lock(root, tid)?;
+        let (t, i) = task_and_run(root, tid, rid)?;
+        let run = t["runs"][i].clone();
+        if run["kind"] == "review" {
+            write_review_checkpoint(root, &t, rid)?;
+        }
+        let mut result = agent_process(root, &t, rid, m, true, false);
+        let mut retried = false;
+        let result = loop {
+            match result {
+                Err(Failure(_, SESSION_GONE)) => {
+                    crate::board::run_log::retried(Some(tid), &run, crate::board::run_log::SESSION_UNAVAILABLE);
+                    result = agent_process(root, &task_and_run(root, tid, rid)?.0, rid, m, false, false);
+                }
+                // A clean run that never called Solace gets one fresh agent, never a resume.
+                Err(Failure(_, NO_TOOL)) if !retried => {
+                    retried = true;
+                    crate::board::run_log::retried(Some(tid), &run, crate::board::run_log::NO_SOLACE_CALL);
+                    result = agent_process(root, &task_and_run(root, tid, rid)?.0, rid, m, false, true);
+                }
+                // A discussion agent that exited after replying gets a fresh agent,
+                // briefed with every note, at the human's next note.
+                Err(Failure(_, REPLIED)) => {
+                    wait_discussion(&open(root)?, tid, rid, None)?;
+                    result = agent_process(root, &task_and_run(root, tid, rid)?.0, rid, m, false, false);
+                }
+                other => break other,
+            }
+        };
+        let current = task(root, tid)?;
+        if matches!(run["kind"].as_str(), Some("review" | "discuss")) || m["run"].is_array() {
+            let dir = conversation_dir(root, tid, rid)?;
+            if dir.exists() {
+                crate::board::claude_sign_in::remove_run_folder(&dir, Some(tid), rid)?;
+            }
+        }
+        if crate::board::task_model::column(&flow(root)?, &current)["final"] == true {
+            clean_conversation(root, tid)?;
+        }
+        result
+    })();
+    if let Err(e) = result {
+        let _ = Watch::Task(root, tid).fail(rid, &e.0, crate::board::run_log::RunFailure::Solace);
+    }
+    if let Ok((t, i)) = task_and_run(root, tid, rid)
+        && t["runs"][i]["state"] == "ended"
+    {
+        let took = crate::board::run_usage::ended(&scope::top(root), t["runs"].as_array().unwrap(), i, m);
+        crate::board::task_usage::run_counted(root, tid, rid, took);
+    }
 }

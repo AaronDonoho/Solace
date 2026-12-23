@@ -144,7 +144,7 @@ fn taken(top: &Path, version: &str) -> bool {
     })
 }
 
-fn semver(version: &str) -> Option<[u64; 3]> {
+pub(crate) fn semver(version: &str) -> Option<[u64; 3]> {
     let parts: Vec<&str> = version.split('.').collect();
     if parts.len() != 3 {
         return None;

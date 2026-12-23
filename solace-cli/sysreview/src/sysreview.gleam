@@ -1,5 +1,5 @@
 //// System Review page: run a review of the whole workspace by hand, of the kinds ticked,
-//// and list the reviews that completed.
+//// and list every review with how it stands.
 
 import gleam/dynamic/decode
 import gleam/int
@@ -28,10 +28,12 @@ pub type Kind {
   Security
   CodeQuality
   UserExperience
+  ErrorLogs
+  Usage
 }
 
 pub fn kinds() -> List(Kind) {
-  [Security, CodeQuality, UserExperience]
+  [Security, CodeQuality, UserExperience, ErrorLogs, Usage]
 }
 
 /// The id a start request names the kind by.
@@ -40,6 +42,8 @@ pub fn kind_id(kind: Kind) -> String {
     Security -> "security"
     CodeQuality -> "code-quality"
     UserExperience -> "user-experience"
+    ErrorLogs -> "error-logs"
+    Usage -> "usage"
   }
 }
 
@@ -48,21 +52,23 @@ pub fn kind_label(kind: Kind) -> String {
     Security -> "Security"
     CodeQuality -> "Code quality"
     UserExperience -> "User experience"
+    ErrorLogs -> "Error Logs"
+    Usage -> "Usage"
   }
 }
 
 pub type Model {
   Model(
     tab: Tab,
+    /// The kinds the project offers, in the page's order.
+    offered: List(Kind),
     chosen: List(Kind),
     starting: Bool,
-    /// The kinds of the review last started; [] before one starts.
-    started: List(Kind),
     error: String,
-    /// The completed reviews, newest first, as the server last listed them.
-    past: Option(List(Review)),
-    past_error: String,
-    /// The id of the review whose details show in the dialog.
+    /// Every review, newest first, as the server last listed them.
+    reviews: Option(List(Review)),
+    reviews_error: String,
+    /// The id of the review whose details show beside the list.
     open: Option(String),
     /// The text of `SYSTEMREVIEWS.md`, as the server last read it.
     log: Option(String),
@@ -81,7 +87,8 @@ pub type Model {
     missed_error: String,
     /// Whether a missed review's answer is on its way.
     answering: Bool,
-    /// Whether the shell shows this page; a missed review is read once it is.
+    /// Whether the shell shows this page; a missed review, or one that ended,
+    /// is read once it is.
     shown: Bool,
     source: Option(solace_task.Source),
   )
@@ -89,14 +96,19 @@ pub type Model {
 
 pub type Msg {
   Select(Tab)
+  /// The reply to `GET /system-reviews/kinds`: the ids of the kinds the
+  /// project offers, or a refusal.
+  KindsLoaded(String)
   ToggleKind(Kind, Bool)
   StartReview
-  /// The reply to a start: the kinds it asked for, and the run or a refusal.
-  ReviewStarted(List(Kind), String)
-  /// The reply to `GET /system-reviews`: the completed reviews, or a refusal.
-  PastLoaded(String)
+  /// The reply to a start: the run, or a refusal.
+  ReviewStarted(String)
+  /// The reply to `GET /system-reviews`, or to reading the reviews that ended:
+  /// every review, or a refusal.
+  ReviewsLoaded(String)
+  /// A `systemReviews` event: every review.
+  ReviewsHeard(String)
   OpenReview(String)
-  CloseReview
   /// The reply to `GET /system-reviews/log`: the log's text, or a refusal.
   LogLoaded(String)
   /// The reply to `GET /system-reviews/schedules`: every schedule, or a refusal.
@@ -132,16 +144,18 @@ pub type Msg {
   MissedRead(String)
 }
 
-/// Every kind is chosen at first.
+/// Every kind offered is chosen at first. Until the server says which ones the
+/// project offers, those are the ones every project does.
 pub fn initial() -> Model {
+  let offered = list.filter(kinds(), fn(kind) { kind != Usage })
   Model(
     tab: RunTab,
-    chosen: kinds(),
+    offered:,
+    chosen: offered,
     starting: False,
-    started: [],
     error: "",
-    past: None,
-    past_error: "",
+    reviews: None,
+    reviews_error: "",
     open: None,
     log: None,
     log_error: "",
@@ -160,11 +174,22 @@ pub fn initial() -> Model {
 }
 
 pub fn init(_flags: Nil) -> #(Model, effect.Effect(Msg)) {
-  #(initial(), effect.none())
+  #(initial(), get("/system-reviews/kinds", KindsLoaded))
 }
 
 pub fn update(model: Model, msg: Msg) -> #(Model, effect.Effect(Msg)) {
   case msg {
+    KindsLoaded(text) ->
+      case json.parse(text, decode.list(decode.string)) {
+        Ok(ids) -> #(
+          offer(
+            model,
+            list.filter(kinds(), fn(k) { list.contains(ids, kind_id(k)) }),
+          ),
+          effect.none(),
+        )
+        Error(_) -> #(model, effect.none())
+      }
     Connected ->
       case model.source {
         Some(_) -> #(model, effect.none())
@@ -175,9 +200,12 @@ pub fn update(model: Model, msg: Msg) -> #(Model, effect.Effect(Msg)) {
               Listening(
                 solace_task.events(
                   "",
-                  fn(text) { send(MissedHeard(text)) },
+                  fn(text) {
+                    send(MissedHeard(text))
+                    send(ReviewsHeard(text))
+                  },
                   fn() { Nil },
-                  ["missedReviews"],
+                  ["missedReviews", "systemReviews"],
                 ),
               ),
             )
@@ -194,7 +222,29 @@ pub fn update(model: Model, msg: Msg) -> #(Model, effect.Effect(Msg)) {
         Ok(missed) -> heard(model, missed)
         Error(_) -> #(model, effect.none())
       }
-    Shown(shown) -> heard(Model(..model, shown:), model.missed)
+    Shown(shown) -> {
+      let #(model, missed) = heard(Model(..model, shown:), model.missed)
+      #(
+        model,
+        effect.batch([
+          missed,
+          case shown && unread(model) != [] {
+            True -> read_reviews()
+            False -> effect.none()
+          },
+        ]),
+      )
+    }
+    ReviewsHeard(text) ->
+      case
+        json.parse(
+          text,
+          decode.at(["systemReviews"], decode.list(review_decoder())),
+        )
+      {
+        Ok(reviews) -> reviews_heard(model, reviews)
+        Error(_) -> #(model, effect.none())
+      }
     RunMissed(id) -> answer(model, id, "run")
     SkipMissed(id) -> answer(model, id, "skip")
     MissedAnswered(text) ->
@@ -220,7 +270,7 @@ pub fn update(model: Model, msg: Msg) -> #(Model, effect.Effect(Msg)) {
     AddSchedule -> #(
       Model(
         ..model,
-        editing: Some(schedule.new(list.map(kinds(), kind_id))),
+        editing: Some(schedule.new(list.map(model.offered, kind_id))),
         opened: model.opened + 1,
         edit_error: "",
       ),
@@ -313,10 +363,12 @@ pub fn update(model: Model, msg: Msg) -> #(Model, effect.Effect(Msg)) {
         )
         Error(_), False -> #(model, effect.none())
       }
-    // Listed afresh each time, so a review that completed since shows.
-    Select(PastTab) -> #(
-      Model(..model, tab: PastTab),
-      get("/system-reviews", PastLoaded),
+    Select(ReviewsTab) -> #(
+      Model(..model, tab: ReviewsTab),
+      case model.reviews {
+        Some(_) -> effect.none()
+        None -> get("/system-reviews", ReviewsLoaded)
+      },
     )
     // Read afresh each time, so a review that completed since shows.
     Select(LogTab) -> #(
@@ -333,16 +385,17 @@ pub fn update(model: Model, msg: Msg) -> #(Model, effect.Effect(Msg)) {
         )
         Error(_) -> #(Model(..model, log_error: refusal(text)), effect.none())
       }
-    PastLoaded(text) ->
-      case json.parse(text, decode.list(review_decoder())) {
-        Ok(past) -> #(
-          Model(..model, past: Some(past), past_error: ""),
+    ReviewsLoaded(text) ->
+      case json.parse(text, decode.list(review_decoder())), model.reviews {
+        // The event stream keeps a known list current; a late reply may be older.
+        Ok(_), Some(_) -> #(model, effect.none())
+        Ok(reviews), None -> reviews_heard(model, reviews)
+        Error(_), _ -> #(
+          Model(..model, reviews_error: refusal(text)),
           effect.none(),
         )
-        Error(_) -> #(Model(..model, past_error: refusal(text)), effect.none())
       }
     OpenReview(id) -> #(Model(..model, open: Some(id)), effect.none())
-    CloseReview -> #(Model(..model, open: None), effect.none())
     ToggleKind(kind, on) -> #(
       Model(..model, chosen: choose(model.chosen, kind, on)),
       effect.none(),
@@ -353,19 +406,22 @@ pub fn update(model: Model, msg: Msg) -> #(Model, effect.Effect(Msg)) {
         False -> {
           let chosen = model.chosen
           #(
-            Model(..model, starting: True, started: [], error: ""),
-            post("/system-reviews", start_body(chosen), fn(text) {
-              ReviewStarted(chosen, text)
-            }),
+            Model(..model, starting: True, error: ""),
+            post("/system-reviews", start_body(chosen), ReviewStarted),
           )
         }
       }
-    ReviewStarted(kinds, text) ->
-      case json.parse(text, run_decoder()) {
-        Ok(_) -> #(
-          Model(..model, starting: False, started: kinds, error: ""),
-          effect.none(),
-        )
+    ReviewStarted(text) ->
+      case json.parse(text, started_decoder()) {
+        Ok(review) -> {
+          let reviews = option.unwrap(model.reviews, [])
+          let model = Model(..model, starting: False, error: "")
+          // The event stream may have listed the review already, even as ended.
+          case list.any(reviews, fn(r) { r.id == review.id }) {
+            True -> #(model, effect.none())
+            False -> #(listed(model, [review, ..reviews]), effect.none())
+          }
+        }
         Error(_) -> #(
           Model(..model, starting: False, error: refusal(text)),
           effect.none(),
@@ -385,7 +441,7 @@ fn choose(chosen: List(Kind), kind: Kind, on: Bool) -> List(Kind) {
 }
 
 pub fn start_disabled(model: Model) -> Bool {
-  model.starting || model.chosen == []
+  model.starting || model.chosen == [] || running(model) != None
 }
 
 /// A start request's body: `{"kinds": [<id>, ...]}`.
@@ -395,17 +451,6 @@ pub fn start_body(kinds: List(Kind)) -> String {
       #("kinds", json.array(kinds, fn(kind) { json.string(kind_id(kind)) })),
     ]),
   )
-}
-
-pub fn started_text(kinds: List(Kind)) -> String {
-  "Review started: "
-  <> string.join(list.map(kinds, kind_label), ", ")
-  <> ". Its findings will appear as tasks in Planning."
-}
-
-/// A started review's run: the server answers a start with it.
-fn run_decoder() -> decode.Decoder(String) {
-  decode.field("id", decode.string, decode.success)
 }
 
 fn refusal(text: String) -> String {
@@ -458,11 +503,10 @@ pub fn view(model: Model) -> element.Element(Msg) {
       case model.tab {
         RunTab -> run_view(model)
         SchedulesTab -> schedules_view(model)
-        PastTab -> past_view(model)
+        ReviewsTab -> reviews_view(model)
         LogTab -> log_view(model)
       },
     ),
-    review_dialog(model),
     schedule_dialog(model),
   ])
 }
@@ -503,7 +547,7 @@ const view_styles =
   <> solace_task.tab_styles
   <> solace_task.modal_styles
   <> missed_styles
-  <> ":host{display:block;--sheet:#f7f6f0;--paper:#fffefa;--ink:#172226;--soft:#46575a;--line:#94a7a5;--edge:#172226;--hover:#e7eeea;--focus:#174f78;--well:#eceee6;--code:#eef1ec;--ok-text:#1a6b30;--warn-text:#8a4a0a;--revision:#a32628;--shadow:#17222626}
+  <> ":host{display:block;--sheet:#f7f6f0;--paper:#fffefa;--ink:#172226;--soft:#46575a;--line:#94a7a5;--edge:#172226;--hover:#e7eeea;--focus:#174f78;--well:#eceee6;--code:#eef1ec;--sel:#bfd5ce;--ok-text:#1a6b30;--warn-text:#8a4a0a;--revision:#a32628;--shadow:#17222626}
 .sysreview{font:15px/1.45 'IBM Plex Sans',system-ui,sans-serif;min-height:calc(100dvh - 56px);box-sizing:border-box;background:var(--sheet);color:var(--ink);--tabs-height:44px;--tab-pad:0 18px}
 .sysreview>[role=tabpanel]{padding:var(--space-6)}
 .review-run{display:flex;flex-wrap:wrap;gap:var(--space-3);align-items:center;margin:0 0 var(--space-4)}
@@ -517,11 +561,16 @@ const view_styles =
 .past-reviews th{font-size:13px;color:var(--soft);font-weight:600}
 .past-reviews tbody tr{cursor:pointer}
 .past-reviews tbody tr:hover{background:var(--hover)}
+.past-reviews tbody tr[aria-current=true]{background:var(--sel)}
+.reviews{display:grid;grid-template-columns:auto minmax(20rem,1fr);gap:var(--space-6);align-items:start}
+.reviews>.review-details{position:sticky;top:calc(56px + var(--space-6));max-height:calc(100dvh / var(--font-scale,1) - 56px - 2*var(--space-6));overflow:auto}
+@media (max-width:900px){.reviews{grid-template-columns:minmax(0,1fr)}.reviews>.review-details{position:static;max-height:none}}
+.latest-results h2{font-size:17px;margin:0 0 var(--space-2)}
 .review-open{font:inherit;color:var(--ink);background:none;border:0;padding:0;min-height:0;text-align:left;cursor:pointer}
 .review-open:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
 .review-details{display:grid;grid-template-columns:auto 1fr;gap:var(--space-1) var(--space-3);margin:0 0 var(--space-4)}
 .review-details dt{color:var(--soft)}
-.review-details dd{margin:0}
+.review-details dd{margin:0;overflow-wrap:anywhere}
 .review-details ul{margin:0;padding-left:var(--space-5)}
 .actions{display:flex;justify-content:flex-end;gap:var(--space-2)}
 .schedule-add{margin:0 0 var(--space-4)}
@@ -537,7 +586,7 @@ fn run_view(model: Model) -> List(element.Element(Msg)) {
           attribute.class("kind-choice"),
           attribute.attribute("aria-label", "Review kinds"),
         ],
-        list.map(kinds(), fn(kind) {
+        list.map(model.offered, fn(kind) {
           kind_pick(list.contains(model.chosen, kind), kind, fn(on) {
             ToggleKind(kind, on)
           })
@@ -558,11 +607,19 @@ fn run_view(model: Model) -> List(element.Element(Msg)) {
       ),
     ]),
     error_box(model.error),
-    case model.started {
-      [] -> element.none()
-      kinds ->
+    case running(model) {
+      None -> element.none()
+      Some(review) ->
         html.p([attribute.class("started"), attribute.role("status")], [
-          html.text(started_text(kinds)),
+          html.text(running_text(review)),
+        ])
+    },
+    case latest(model) {
+      None -> element.none()
+      Some(review) ->
+        html.section([attribute.class("latest-results")], [
+          html.h2([], [html.text("Latest results")]),
+          review_details(review),
         ])
     },
   ]
@@ -571,19 +628,19 @@ fn run_view(model: Model) -> List(element.Element(Msg)) {
 pub type Tab {
   RunTab
   SchedulesTab
-  PastTab
+  ReviewsTab
   LogTab
 }
 
 pub fn tabs() -> List(Tab) {
-  [RunTab, SchedulesTab, PastTab, LogTab]
+  [RunTab, SchedulesTab, ReviewsTab, LogTab]
 }
 
 fn tab_name(tab: Tab) -> String {
   case tab {
     RunTab -> "run"
     SchedulesTab -> "schedules"
-    PastTab -> "past"
+    ReviewsTab -> "reviews"
     LogTab -> "log"
   }
 }
@@ -592,32 +649,49 @@ pub fn tab_label(tab: Tab) -> String {
   case tab {
     RunTab -> "Run review"
     SchedulesTab -> "Schedules"
-    PastTab -> "Past reviews"
+    ReviewsTab -> "Reviews"
     LogTab -> "Log"
   }
 }
 
-/// A completed review: its run, when the run started and ended (seconds), the
-/// kind ids, the version reviewed and its finding tasks' ids.
+/// A review: its run, when the run started and ended (seconds), the kind ids,
+/// the version reviewed, its finding tasks' ids, why it ended unfinished and
+/// whether the human has read it.
 pub type Review {
   Review(
     id: String,
+    state: State,
     started: Int,
-    ended: Int,
+    ended: Option(Int),
     kinds: List(String),
     version: Option(String),
     findings: List(String),
+    reason: Option(String),
+    read: Bool,
   )
 }
 
 fn review_decoder() -> decode.Decoder(Review) {
+  use state <- decode.then(state_decoder())
   use id <- decode.field("id", decode.string)
   use started <- decode.field("started", decode.int)
-  use ended <- decode.field("ended", decode.int)
+  use ended <- decode.field("ended", decode.optional(decode.int))
   use kinds <- decode.field("kinds", decode.list(decode.string))
   use version <- decode.field("version", decode.optional(decode.string))
   use findings <- decode.field("findings", decode.list(decode.string))
-  decode.success(Review(id:, started:, ended:, kinds:, version:, findings:))
+  use reason <- decode.field("reason", decode.optional(decode.string))
+  use read <- decode.field("read", decode.bool)
+  decode.success(Review(
+    id:,
+    state:,
+    started:,
+    ended:,
+    kinds:,
+    version:,
+    findings:,
+    reason:,
+    read:,
+  ))
 }
 
 /// A kind id's label; an id the page doesn't know shows as it is.
@@ -670,74 +744,25 @@ fn error_box(message: String) -> element.Element(Msg) {
   }
 }
 
-fn past_view(model: Model) -> List(element.Element(Msg)) {
-  [
-    error_box(model.past_error),
-    case model.past {
-      None -> element.none()
-      Some([]) ->
-        html.p([attribute.class("no-reviews")], [
-          html.text("No completed reviews yet."),
-        ])
-      Some(past) ->
-        html.table([attribute.class("past-reviews")], [
-          html.thead([], [
-            html.tr(
-              [],
-              list.map(
-                ["Started", "Ended", "Kinds", "Version", "Findings"],
-                fn(name) { html.th([], [html.text(name)]) },
-              ),
-            ),
-          ]),
-          html.tbody([], list.map(past, review_row)),
-        ])
-    },
-  ]
-}
-
-/// A review's row; clicking it, or its Started button from the keyboard, opens its details.
-fn review_row(review: Review) -> element.Element(Msg) {
-  html.tr([event.on_click(OpenReview(review.id))], [
+/// A review's row; clicking it, or its Started button from the keyboard, opens
+/// its details. The open one's is marked.
+fn review_row(review: Review, open: Bool) -> element.Element(Msg) {
+  let current = case open {
+    True -> attribute.attribute("aria-current", "true")
+    False -> attribute.none()
+  }
+  html.tr([current, event.on_click(OpenReview(review.id))], [
     html.td([], [
       html.button([attribute.class("review-open")], [
         html.text(clock(review.started)),
       ]),
     ]),
-    html.td([], [html.text(clock(review.ended))]),
+    html.td([], [html.text(ended_text(review))]),
+    html.td([], [html.text(state_text(review.state))]),
     html.td([], [html.text(kinds_text(review))]),
     html.td([], [html.text(version_text(review))]),
     html.td([], [html.text(int.to_string(list.length(review.findings)))]),
   ])
-}
-
-/// The open review's details over the page; none while no review is open.
-fn review_dialog(model: Model) -> element.Element(Msg) {
-  let open = case model.open, model.past {
-    Some(id), Some(past) -> list.find(past, fn(review) { review.id == id })
-    _, _ -> Error(Nil)
-  }
-  case open {
-    Error(_) -> element.none()
-    Ok(review) ->
-      solace_task.modal([
-        html.dl([attribute.class("review-details")], [
-          html.dt([], [html.text("Started")]),
-          html.dd([], [html.text(clock(review.started))]),
-          html.dt([], [html.text("Ended")]),
-          html.dd([], [html.text(clock(review.ended))]),
-          html.dt([], [html.text("Kinds")]),
-          html.dd([], [html.text(kinds_text(review))]),
-          html.dt([], [html.text("Version")]),
-          html.dd([], [html.text(version_text(review))]),
-          html.dt([], [html.text("Findings")]),
-          html.dd([], [findings_view(review.findings)]),
-        ]),
-        html.div([attribute.class("actions")], [
-          html.button([event.on_click(CloseReview)], [html.text("Close")]),
-        ]),
-      ])
-  }
 }
 
 fn findings_view(findings: List(String)) -> element.Element(Msg) {
@@ -867,7 +892,13 @@ fn schedule_row(s: schedule.Schedule) -> element.Element(Msg) {
 fn schedule_dialog(model: Model) -> element.Element(Msg) {
   case model.editing {
     None -> element.none()
-    Some(s) ->
+    Some(s) -> {
+      // A saved schedule can hold a kind no longer offered; it shows so it can be unticked.
+      let shown =
+        list.filter(kinds(), fn(kind) {
+          list.contains(model.offered, kind)
+          || list.contains(s.kinds, kind_id(kind))
+        })
       solace_task.modal([
         html.div([attribute.class("schedule-form")], [
           html.fieldset(
@@ -875,7 +906,7 @@ fn schedule_dialog(model: Model) -> element.Element(Msg) {
               attribute.class("kind-choice"),
               attribute.attribute("aria-label", "Review kinds"),
             ],
-            list.map(kinds(), fn(kind) {
+            list.map(shown, fn(kind) {
               kind_pick(list.contains(s.kinds, kind_id(kind)), kind, fn(on) {
                 EditKind(kind, on)
               })
@@ -966,6 +997,7 @@ fn schedule_dialog(model: Model) -> element.Element(Msg) {
           ),
         ]),
       ])
+    }
   }
 }
 
@@ -1010,8 +1042,8 @@ fn heard(
 }
 
 /// A scheduled review that didn't run, as the server lists it: its schedule's
-/// id, kind ids and repeat, the latest time it was due, in seconds, and whether
-/// the human has read it.
+/// id, kind ids and repeat, the latest time it was due, in seconds, whether the
+/// human has read it, and the reason when it couldn't start.
 pub type MissedReview {
   MissedReview(
     schedule: String,
@@ -1019,6 +1051,7 @@ pub type MissedReview {
     repeat: schedule.Repeat,
     due: Int,
     read: Bool,
+    reason: Option(String),
   )
 }
 
@@ -1029,7 +1062,19 @@ pub fn missed_decoder() -> decode.Decoder(List(MissedReview)) {
     use repeat <- decode.field("repeat", schedule.repeat_decoder())
     use due <- decode.field("due", decode.int)
     use read <- decode.field("read", decode.bool)
-    decode.success(MissedReview(schedule:, kinds:, repeat:, due:, read:))
+    use reason <- decode.optional_field(
+      "reason",
+      None,
+      decode.map(decode.string, Some),
+    )
+    decode.success(MissedReview(
+      schedule:,
+      kinds:,
+      repeat:,
+      due:,
+      read:,
+      reason:,
+    ))
   })
 }
 
@@ -1038,7 +1083,8 @@ pub fn missed_path(id: String, action: String) -> String {
   "/system-reviews/missed/" <> id <> "/" <> action
 }
 
-/// "Weekly security review was due <date and time> and didn't run."
+/// "Weekly security review was due <date and time> and didn't run.", or "and
+/// couldn't start: <reason>." when it has a reason.
 pub fn missed_text(missed: MissedReview) -> String {
   let repeat = case missed.repeat {
     schedule.Once -> "Scheduled"
@@ -1049,7 +1095,10 @@ pub fn missed_text(missed: MissedReview) -> String {
   <> string.lowercase(kind_ids_text(missed.kinds))
   <> " review was due "
   <> clock(missed.due)
-  <> " and didn't run."
+  <> case missed.reason {
+    Some(reason) -> " and couldn't start: " <> reason <> "."
+    None -> " and didn't run."
+  }
 }
 
 /// The missed-review banner's styles, for each page that shows it.
@@ -1148,4 +1197,197 @@ pub fn missed_notice(
         },
       ])
   }
+}
+
+/// The model holding `reviews`. Once no review runs, a refusal shown while one
+/// did no longer holds.
+fn listed(model: Model, reviews: List(Review)) -> Model {
+  let listed = Model(..model, reviews: Some(reviews), reviews_error: "")
+  case running(model), running(listed) {
+    Some(_), None -> Model(..listed, error: "")
+    _, _ -> listed
+  }
+}
+
+/// The review running now: the server runs one at a time.
+pub fn running(model: Model) -> Option(Review) {
+  option.unwrap(model.reviews, [])
+  |> list.find(fn(review) { review.state == Running })
+  |> option.from_result
+}
+
+pub fn running_text(review: Review) -> String {
+  "A review is running (started "
+  <> clock(review.started)
+  <> "): "
+  <> kinds_text(review)
+}
+
+/// The review a start began: the server answers with its run.
+fn started_decoder() -> decode.Decoder(Review) {
+  use id <- decode.field("id", decode.string)
+  use started <- decode.field("started", decode.int)
+  use kinds <- decode.subfield(["context", "kinds"], decode.list(decode.string))
+  use version <- decode.subfield(
+    ["context", "version"],
+    decode.optional(decode.string),
+  )
+  decode.success(Review(
+    id:,
+    state: Running,
+    started:,
+    ended: None,
+    kinds:,
+    version:,
+    findings: [],
+    reason: None,
+    read: False,
+  ))
+}
+
+/// How a review stands: running, or how it ended. A stopped one was cut off by
+/// a restart of the Solace server.
+pub type State {
+  Running
+  Finished
+  Failed
+  Stopped
+}
+
+pub fn state_text(state: State) -> String {
+  case state {
+    Running -> "Running"
+    Finished -> "Finished"
+    Failed -> "Failed"
+    Stopped -> "Stopped"
+  }
+}
+
+/// A run's state from its `state` and its `outcome`, null until it ends.
+fn state_decoder() -> decode.Decoder(State) {
+  use state <- decode.field("state", decode.string)
+  use outcome <- decode.field("outcome", decode.optional(decode.string))
+  decode.success(case state, outcome {
+    "ended", Some("finished") -> Finished
+    "ended", Some("failed") -> Failed
+    "ended", _ -> Stopped
+    _, _ -> Running
+  })
+}
+
+/// When the review ended; blank while it runs.
+fn ended_text(review: Review) -> String {
+  option.map(review.ended, clock) |> option.unwrap("")
+}
+
+fn reviews_view(model: Model) -> List(element.Element(Msg)) {
+  [
+    error_box(model.reviews_error),
+    case model.reviews {
+      None -> element.none()
+      Some([]) ->
+        html.p([attribute.class("no-reviews")], [html.text("No reviews yet.")])
+      Some(reviews) ->
+        html.div([attribute.class("reviews")], [
+          html.table([attribute.class("past-reviews")], [
+            html.thead([], [
+              html.tr(
+                [],
+                list.map(
+                  ["Started", "Ended", "State", "Kinds", "Version", "Findings"],
+                  fn(name) { html.th([], [html.text(name)]) },
+                ),
+              ),
+            ]),
+            html.tbody(
+              [],
+              list.map(reviews, fn(review) {
+                review_row(review, model.open == Some(review.id))
+              }),
+            ),
+          ]),
+          case list.find(reviews, fn(r) { model.open == Some(r.id) }) {
+            Ok(review) -> review_details(review)
+            Error(_) -> element.none()
+          },
+        ])
+    },
+  ]
+}
+
+/// Why the review ended unfinished; nothing when it has no reason.
+fn reason_view(review: Review) -> List(element.Element(Msg)) {
+  case review.reason {
+    None -> []
+    Some(reason) -> [
+      html.dt([], [html.text("Reason")]),
+      html.dd([], [solace_task.md("", reason)]),
+    ]
+  }
+}
+
+/// The reviews that ended and the human hasn't read.
+fn unread(model: Model) -> List(Review) {
+  option.unwrap(model.reviews, [])
+  |> list.filter(fn(review) { review.state != Running && !review.read })
+}
+
+fn read_reviews() -> effect.Effect(Msg) {
+  post("/system-reviews/read", "{}", ReviewsLoaded)
+}
+
+/// The model holding `reviews`. One that ended since the last list is read when
+/// the page shows; else the page asks for the human's attention.
+fn reviews_heard(
+  model: Model,
+  reviews: List(Review),
+) -> #(Model, effect.Effect(Msg)) {
+  let known = list.map(unread(model), fn(review) { review.id })
+  let model = listed(model, reviews)
+  let ended =
+    list.any(unread(model), fn(review) { !list.contains(known, review.id) })
+  #(model, case ended, model.shown {
+    False, _ -> effect.none()
+    True, True -> read_reviews()
+    True, False -> event.emit("attention", json.null())
+  })
+}
+
+/// The review that ended last, however it ended.
+fn latest(model: Model) -> Option(Review) {
+  let ended = fn(review: Review) { option.unwrap(review.ended, 0) }
+  option.unwrap(model.reviews, [])
+  |> list.filter(fn(review) { review.state != Running })
+  |> list.sort(fn(a, b) { int.compare(ended(b), ended(a)) })
+  |> list.first
+  |> option.from_result
+}
+
+fn review_details(review: Review) -> element.Element(Msg) {
+  html.dl([attribute.class("review-details")], [
+    html.dt([], [html.text("Started")]),
+    html.dd([], [html.text(clock(review.started))]),
+    html.dt([], [html.text("Ended")]),
+    html.dd([], [html.text(ended_text(review))]),
+    html.dt([], [html.text("State")]),
+    html.dd([], [html.text(state_text(review.state))]),
+    ..list.append(reason_view(review), [
+      html.dt([], [html.text("Kinds")]),
+      html.dd([], [html.text(kinds_text(review))]),
+      html.dt([], [html.text("Version")]),
+      html.dd([], [html.text(version_text(review))]),
+      html.dt([], [html.text("Findings")]),
+      html.dd([], [findings_view(review.findings)]),
+    ])
+  ])
+}
+
+/// The model offering `offered`: a kind not offered before starts chosen, and
+/// the others stay as the human ticked them.
+fn offer(model: Model, offered: List(Kind)) -> Model {
+  let chosen =
+    list.filter(offered, fn(kind) {
+      list.contains(model.chosen, kind) || !list.contains(model.offered, kind)
+    })
+  Model(..model, offered:, chosen:)
 }

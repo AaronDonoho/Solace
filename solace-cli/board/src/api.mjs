@@ -13,6 +13,7 @@ export function request(base, path, method, body, receive) {
 export function reload() {
   globalThis.location?.reload();
 }
+export function after(ms, callback) { setTimeout(callback, ms); }
 
 // Browser storage may be missing or blocked; the board works without it.
 export function load(key) {

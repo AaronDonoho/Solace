@@ -2410,3 +2410,21 @@ pub fn store_missing_test() {
   )
   |> should.be_true
 }
+
+/// A message Solace couldn't read is told in a notice with no task to show,
+/// also in a workspace with no lane for the root; a replayed one is not.
+pub fn an_unread_message_is_told_test() {
+  let event = board.Live("{\"unreadMessage\":\"0001.json\"}")
+  let before = deps_board()
+  let #(model, _) = board.update(before, event)
+  let rendered = board.view(model) |> element.to_string
+  assert string.contains(rendered, "An agent's message couldn't be read")
+    || string.contains(rendered, "An agent&#39;s message couldn&#39;t be read")
+  assert !string.contains(rendered, "Show task")
+  assert board.raised(before.notices, model.notices)
+  let #(replayed, _) =
+    board.update(board.Model(..before, caught_up: False), event)
+  let #(replayed, _) = board.update(replayed, board.CaughtUp)
+  assert replayed.notices == []
+  assert replayed.replay == []
+}

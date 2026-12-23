@@ -38,7 +38,11 @@ test('A11: <solace-task> uses only the HTTP API, including live task and workflo
   const requests = [];
   let current = { id: 't1', title: 'Initial', body: 'Description', column: 'backlog', rank: 1,
     type: 'implementation', paused_from: null, notes: [], questions: [], runs: [], changes: [], stamps: {}, links: [] };
-  const workflow = { columns: [{ id: 'backlog', label: 'Backlog', actions: ['plan'], final: false }]};
+  const workflow = { columns: [
+    { id: 'backlog', label: 'Backlog', actions: ['plan'], final: false },
+    { id: 'planning', label: 'Planning', actions: ['cancel', 'complete'], final: false },
+  ]};
+  const sentActions = [];
   let events;
   const server = Bun.serve({ port: 0, fetch: async req => {
     const path = new URL(req.url).pathname;
@@ -50,6 +54,7 @@ test('A11: <solace-task> uses only the HTTP API, including live task and workflo
     if (req.method === 'GET') return Response.json(path === '/graph/review' ? { summary: '1 effects added, 0 signature changed, 0 test unfinished' } : path === '/workflow' ? workflow : current);
     const body = await req.json();
     if (path.endsWith('/actions')) {
+      sentActions.push(body.action);
       if (body.action === 'complete') return Response.json({ code: 'E7006', message: 'Approval required' }, { status: 409 });
       current = { ...current, column: 'planning' };
     } else if (path.endsWith('/notes')) current.notes.push({ author: 'human', text: body.text });
@@ -59,9 +64,8 @@ test('A11: <solace-task> uses only the HTTP API, including live task and workflo
   }});
   const fetchOriginal = globalThis.fetch;
   const confirmOriginal = globalThis.confirm;
-  const confirmations = [];
-  let acceptConfirmation = false;
-  globalThis.confirm = question => { confirmations.push(question); return acceptConfirmation; };
+  const browserQuestions = [];
+  globalThis.confirm = question => { browserQuestions.push(question); return false; };
   const controllers = [];
   globalThis.fetch = (path, options) => fetchOriginal(new URL(path, server.url), options);
   // EventSource is a browser primitive absent from Bun; consume real SSE here.
@@ -99,30 +103,40 @@ test('A11: <solace-task> uses only the HTTP API, including live task and workflo
     t.dispatch(new task.Edit(true)); t.dispatch(new task.Title('Edited')); t.dispatch(new task.Save()); await until(() => current.title === 'Edited');
     t.dispatch(new task.Text('Human note')); t.dispatch(new task.AddNote());
     await until(() => t.html().includes('Human note'));
-    t.dispatch(new task.Action('plan')); await until(() => current.column === 'planning');
-    expect(confirmations).toHaveLength(0);
+    t.dispatch(new task.Action('plan')); await until(() => current.column === 'planning' && t.model.acting === '');
     t.dispatch(new task.Text('Keep these instructions'));
-    for (const action of ['cancel', 'complete']) {
+    // The action's reply fetches the task again; that must be over before requests are counted.
+    await settle();
+    for (const [action, question, effect] of [
+      ['cancel', 'Cancel task &quot;Edited&quot;?', 'reverts its changes'],
+      ['complete', 'Complete task &quot;Edited&quot;?', 'keeps its changes'],
+    ]) {
       const before = requests.length;
       const beforeModel = t.model;
+      expect(t.html()).not.toContain(question);
       t.dispatch(new task.Action(action));
+      expect(t.html()).toContain(question);
+      expect(t.html()).toContain(effect);
+      t.dispatch(new task.DismissAction());
       await Bun.sleep(30);
       expect(requests.length).toBe(before);
-      assert_unchanged(`model after ${action}`, t.model, beforeModel);
-      expect(confirmations.at(-1)).toContain(current.title);
+      assert_unchanged(`model after dismissing ${action}`, t.model, beforeModel);
     }
-    expect(confirmations[0]).toContain('reverts its changes');
-    expect(confirmations[1]).toContain('keeps its changes');
-    acceptConfirmation = true;
-    const actions = () => requests.filter(([method, path]) => method === 'POST' && path.endsWith('/actions')).length;
-    const beforeCancel = actions();
     t.dispatch(new task.Action('cancel'));
+    await settle();
+    expect(sentActions).toEqual(['plan']);
+    t.dispatch(new task.ConfirmAction());
     await until(() => t.model.acting === '');
     const { load_draft } = await import('../src/task_api.mjs');
     expect(t.model.text).toBe('');
     expect(load_draft('note-text', 't1')).toBe('');
-    expect(actions()).toBe(beforeCancel + 1);
-    t.dispatch(new task.Action('complete')); await until(() => t.model.error === 'Approval required');
+    expect(sentActions).toEqual(['plan', 'cancel']);
+    await settle();
+    t.dispatch(new task.Action('complete'));
+    await settle();
+    expect(sentActions).toEqual(['plan', 'cancel']);
+    t.dispatch(new task.ConfirmAction()); await until(() => t.model.error === 'Approval required');
+    expect(sentActions).toEqual(['plan', 'cancel', 'complete']);
     // A live update brings a question; its own stream tells the host in a `notice`.
     current.questions = [{ id: 'q1', text: 'Choose', options: ['yes', 'no'] }];
     current.runs = [{ id: 'r1', kind: 'work', state: 'waiting', model: 'fake', log: '/logs/r1' }];
@@ -148,6 +162,7 @@ test('A11: <solace-task> uses only the HTTP API, including live task and workflo
     expect(t.html()).toContain('/contracts?task=t1');
     expect(requests).toContainEqual(['GET', '/graph/review']);
     expect(requests).not.toContainEqual(['GET', '/graph']);
+    expect(browserQuestions).toEqual([]);
   } finally {
     if (confirmOriginal === undefined) delete globalThis.confirm;
     else globalThis.confirm = confirmOriginal;
@@ -864,6 +879,7 @@ test('nothing is asked until the element is added; a host that hands down events
     // Another task: the old stream closes and one for it opens.
     own.dispatch(new task.TaskChanged('t2'));
     expect(browser.sources[0].closed).toBe(true);
+    await settle();
     expect(browser.sources.filter(s => !s.closed)).toHaveLength(1);
     // Hosted: no stream at all; the host's events apply at once.
     const hosted = mount();
@@ -887,6 +903,117 @@ test('a task that leaves its home project tells the host where it went', async (
     t.dispatch(new task.ProjectsLoaded(JSON.stringify({ workspace: true, projects: [{ dir: 'a', name: 'a', base: '/p/a' }, { dir: 'b', name: 'b', base: '/p/b' }] })));
     t.dispatch(new task.Changed(JSON.stringify({ id: 't1', title: 'T', body: '', column: 'x', rank: 1, scope: ['b'] })));
     expect(t.emitted).toEqual([['task-moved', { id: 't1', dir: 'b', base: '/p/b' }]]);
+  } finally { browser.restore(); }
+});
+
+// Task t1 of project a, loaded in an added element. `asked` lists the tasks
+// and workflows requested since.
+async function opened({ hosted }) {
+  const detail = id => ({ id, title: id, body: '', column: 'x', rank: 1, scope: ['a', 'b'] });
+  const workflow = { columns: [{ id: 'x' }] };
+  const browser = fakeBrowser({
+    '/projects': { workspace: true, projects: [{ dir: 'a', name: 'a', base: '/p/a' }, { dir: 'b', name: 'b', base: '/p/b' }] },
+    '/p/a/workflow': workflow, '/p/b/workflow': workflow,
+    '/p/a/tasks/t1': detail('t1'), '/p/a/tasks/t2': detail('t2'),
+    '/p/b/tasks/t1': detail('t1'), '/p/b/tasks/t2': detail('t2'),
+  });
+  const t = mount();
+  const asked = () => browser.paths.filter(p => /\/(tasks\/[^/]+|workflow)$/.test(p)).sort();
+  t.dispatch(new task.HostedChanged(hosted));
+  t.dispatch(new task.BaseChanged('/p/a'));
+  t.dispatch(new task.DirChanged('a'));
+  t.dispatch(new task.TaskChanged('t1'));
+  t.dispatch(new task.Connected());
+  await settle();
+  const first = asked();
+  browser.paths.length = 0;
+  return { t, browser, asked, first };
+}
+
+test('an element added with its attributes set asks once for its task and workflow', async () => {
+  const { browser, first } = await opened({ hosted: true });
+  try {
+    expect(first).toEqual(['/p/a/tasks/t1', '/p/a/workflow']);
+  } finally { browser.restore(); }
+});
+
+// Lustre sets changed attributes one at a time, in an order of its own.
+const switches = {
+  'the task first': [new task.TaskChanged('t2'), new task.DirChanged('b'), new task.BaseChanged('/p/b')],
+  'the project first': [new task.BaseChanged('/p/b'), new task.DirChanged('b'), new task.TaskChanged('t2')],
+};
+for (const [order, changes] of Object.entries(switches)) {
+  test(`switching to a task in another project asks only that project, ${order}`, async () => {
+    const { t, browser, asked } = await opened({ hosted: true });
+    try {
+      changes.forEach(t.dispatch);
+      await settle();
+      expect(asked()).toEqual(['/p/b/tasks/t2', '/p/b/workflow']);
+      expect(t.html()).toContain('t2');
+    } finally { browser.restore(); }
+  });
+
+  test(`a live update during the switch asks no other project, ${order}`, async () => {
+    const { t, browser, asked } = await opened({ hosted: true });
+    try {
+      const update = { project: 'b', task: { id: 't2', title: 't2', body: '', column: 'x', rank: 1 } };
+      const [first, ...rest] = changes;
+      t.dispatch(first);
+      t.dispatch(new task.Live(JSON.stringify(update)));
+      t.dispatch(new task.Live(JSON.stringify({ resync: true })));
+      rest.forEach(t.dispatch);
+      await settle();
+      expect(asked()).toEqual(['/p/b/tasks/t2', '/p/b/workflow']);
+    } finally { browser.restore(); }
+  });
+
+  test(`without a host, switching projects opens one stream, ${order}`, async () => {
+    const { t, browser } = await opened({ hosted: false });
+    try {
+      changes.forEach(t.dispatch);
+      await settle();
+      expect(browser.sources.map(s => [s.path, !!s.closed])).toEqual([['/p/a/events', true], ['/p/b/events', false]]);
+    } finally { browser.restore(); }
+  });
+}
+
+test('changing only the task, or only the project, asks once', async () => {
+  const { t, browser, asked } = await opened({ hosted: true });
+  try {
+    t.dispatch(new task.TaskChanged('t2'));
+    await settle();
+    expect(asked()).toEqual(['/p/a/tasks/t2', '/p/a/workflow']);
+    browser.paths.length = 0;
+    t.dispatch(new task.DirChanged('b'));
+    t.dispatch(new task.BaseChanged('/p/b'));
+    await settle();
+    expect(asked()).toEqual(['/p/b/tasks/t2', '/p/b/workflow']);
+  } finally { browser.restore(); }
+});
+
+test('an open task that moves is asked for once in its next project', async () => {
+  const { t, browser, asked } = await opened({ hosted: true });
+  try {
+    t.dispatch(new task.Live(JSON.stringify({ project: 'a', removed: 't1' })));
+    // The host follows `task-moved` and sets the attributes to match.
+    t.dispatch(new task.DirChanged('b'));
+    t.dispatch(new task.BaseChanged('/p/b'));
+    await settle();
+    expect(t.emitted).toEqual([['task-moved', { id: 't1', dir: 'b', base: '/p/b' }]]);
+    expect(asked()).toEqual(['/p/b/tasks/t1']);
+  } finally { browser.restore(); }
+});
+
+test('an element removed during a switch asks for the task once, when added again', async () => {
+  const { t, browser, asked } = await opened({ hosted: true });
+  try {
+    switches['the task first'].forEach(t.dispatch);
+    t.dispatch(new task.Disconnected());
+    await settle();
+    expect(asked()).toEqual([]);
+    t.dispatch(new task.Connected());
+    await settle();
+    expect(asked()).toEqual(['/p/b/tasks/t2', '/p/b/workflow']);
   } finally { browser.restore(); }
 });
 

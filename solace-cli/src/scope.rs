@@ -189,15 +189,10 @@ pub fn task_in(project: &Path, tid: &str) -> Result<(PathBuf, Value), Failure> {
 /// Runs a task lookup again for a moment while the task server replaces a task
 /// file, so a check that arrives in that moment waits instead of failing.
 pub(crate) fn retry_task<T>(mut f: impl FnMut() -> Result<T, Failure>) -> Result<T, Failure> {
-    const LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
-    const STEP: std::time::Duration = std::time::Duration::from_millis(50);
-    let started = std::time::Instant::now();
-    loop {
-        match f() {
-            Err(e) if e.0 == "E7001 unknown task" && started.elapsed() < LIMIT => std::thread::sleep(STEP),
-            other => return other,
-        }
-    }
+    crate::jsonx::retry_read(|| match f() {
+        Err(e) if e.0 == "E7001 unknown task" => Err(e),
+        other => Ok(other),
+    })?
 }
 
 /// Whether project `dir` is one of the task's `allowed` projects.

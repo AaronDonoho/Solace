@@ -346,7 +346,7 @@ fn probe_args<'a>(args: &[&'a str]) -> Result<(Option<&'a str>, Vec<&'a str>, Op
 fn command_report(result: Out, budget: usize) -> Out {
     match result {
         Ok(text) => Ok(trim_output(&("exit code: 0\n".to_string() + &text), budget)),
-        Err(Failure(text, code)) => Err(Failure(trim_output(&format!("exit code: {code}\n{text}"), budget), code)),
+        Err(e) => Err(Failure(trim_output(&format!("exit code: {}\n{}", e.exit(), e.0), budget), e.1)),
     }
 }
 
@@ -430,12 +430,10 @@ fn early_options(args: &[String], input: &mut dyn FnMut() -> Out, budget: usize)
         if context().is_some() {
             return Ok(Some(crate::lockdown::error("E7010", "serve", "host command")));
         }
-        let port = match a.as_slice() {
-            ["serve"] => 3030,
-            ["serve", "--port", p] => p.parse().map_err(|_| Failure("invalid port".into(), 2))?,
-            _ => return Ok(Some(usage("serve [--port N]"))),
+        let Some((port, start_id, handoff)) = serve_options(&a[1..])? else {
+            return Ok(Some(usage("serve [--port N]")));
         };
-        return Ok(Some(serve(crate::workspace::find(&env::current_dir()?)?, port)));
+        return Ok(Some(serve(crate::workspace::find(&env::current_dir()?)?, port, start_id, handoff)));
     }
     if a.first() == Some(&"migrate") {
         if context().is_some() {
@@ -765,8 +763,8 @@ fn run_read(args: &[String], budget: usize) -> Out {
     }
 }
 
-/// A command in system review run `rid`: plain reads, and `review findings`
-/// to report. Every other command is refused (`E7010`).
+/// A command in system review run `rid`: plain reads, and the `review`
+/// commands. Every other command is refused (`E7010`).
 fn system_review_run(rid: &str, args: &[String], input: &mut dyn FnMut() -> Out, budget: usize) -> Out {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let command = a.first().copied().unwrap_or("");
@@ -784,7 +782,22 @@ fn system_review_run(rid: &str, args: &[String], input: &mut dyn FnMut() -> Out,
     let top = crate::workspace::enclosing(&env::current_dir()?)?.ok_or_else(|| Failure("No Solace root here.".into(), 1))?;
     crate::board::runs::system_review_guard(&top, rid, &a)?;
     if command == "review" {
-        return crate::system_reviews::command(&top, rid, &a, input);
+        return crate::system_reviews::command(&top, rid, &a, input, budget);
     }
     run_read(args, budget)
+}
+
+/// `serve`'s options: its port, and the start ID and handoff the desktop app
+/// gives each server it starts; `None` when one isn't known.
+fn serve_options(a: &[&str]) -> Result<Option<(u16, Option<String>, serde_json::Value)>, Failure> {
+    let (mut port, mut start_id, mut handoff) = (3030, None, serde_json::Value::Null);
+    for pair in a.chunks(2) {
+        match pair {
+            ["--port", p] => port = p.parse().map_err(|_| Failure("invalid port".into(), 2))?,
+            ["--start-id", id] => start_id = Some(id.to_string()),
+            ["--handoff", hex] => handoff = crate::board::stops::handoff(hex),
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some((port, start_id, handoff)))
 }

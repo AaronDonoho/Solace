@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nClaude Code runs sometimes fail within seconds of starting because the sign-in has expired. The way Solace shares the sign-in between runs can probably cause this itself, by throwing away the newest token.\n\n## Evidence\n- 2 errors, \"run failed: sign-in expired\", from `board::run_log.failed`. No error code; the agent program exited with 1.\n- First 2026-12-19T07:15:37Z, last 2026-12-21T05:45:00Z. Version 0.2.11.\n- Both were investigate runs in another workspace, and both failed about 2 seconds after starting.\n- Both times, a conversation in that workspace had been receiving answers less than 30 seconds earlier.\n- After the first, another investigate run started about a minute later and finished normally. The log doesn't say whether the human signed in again in between.\n- After the second, an action was refused 43 seconds later because it named no model (E7001, once). This is probably a result of the expired sign-in, but the log doesn't confirm it.\n\n## Confirmed in the code\n- `board::runs.spawn_agent` gives each persistent Claude Code run its own settings folder, with `.credentials.json` as a link to the real sign-in file.\n- Its comment says that a token refresh replaces the link with a private copy, whose token later goes stale. At the next launch in that folder, Solace deletes the private copy and links to the real file again.\n- Nothing copies a refreshed token back to the real file.\n\n## Probable cause, not confirmed\nWhen a run refreshes the token, the new one exists only in that run's folder. If the refresh made the old token invalid, the real file now holds a dead one. Every other run then fails until the human signs in again, and relinking deletes the only good copy.\n\nTwo runs refreshing the same token at once could give the same error. So could a sign-in that really expired.\n\n## Wanted\n- First confirm the cause: what Claude Code does to a linked sign-in file when it refreshes the token, and whether the old token still works afterwards.\n- If confirmed, a refresh made in one run reaches every later run and the human's own Claude Code.\n- A private copy that is newer than the real sign-in is never thrown away.\n- An older copy never overwrites a newer sign-in, for example when the human has just signed in again.\n- Settings, plugins and hooks stay separate for each run, as now. D-23 says Solace stores no credentials, so ask the human before choosing a fix that has Solace write the sign-in file.\n- Check whether Codex has the same weakness. `spawn_agent` links its `auth.json` too, and never relinks it.\n- **More logging, whatever the cause:** when a launch finds a private copy in place of the link, log that and whether it was newer than the real file. Never log the contents. It would answer whether a refresh came before an expired sign-in.\n\n## Done when\n- The report says what was confirmed about the refresh.\n- A test replaces a run's link with a newer private copy, then launches another run. The newer sign-in is used and kept. It fails on the old code.\n- A test shows that an older private copy doesn't replace a newer sign-in.\n- A test shows that the new log entry holds no token.",
+  "closedTime": 1797929421,
+  "column": "complete",
+  "createdTime": 1797924739,
+  "dependsOn": [],
+  "feature": "ff5e63eb57d89470",
+  "home": "solace-cli",
+  "id": "92c15cc299a3c35a",
+  "links": [],
+  "milestone": null,
+  "rank": 501.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "agents: Claude Code sign-in expires after a token refresh"
+}

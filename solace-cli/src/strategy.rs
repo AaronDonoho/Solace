@@ -23,7 +23,7 @@ use crate::board::runs::REJECTED;
 use crate::board::runs::failed_step_line;
 /// Runs strategy run `rid`'s agent until it exits.
 pub(crate) fn strategy_process(top: &Path, rid: &str) -> Result<(), Failure> {
-    workspace_process(top, rid, strategy_brief)
+    workspace_process(top, rid, strategy_brief, false)
 }
 /// A strategy run's role (Spec 15 §6).
 pub(super) const STRATEGY_ROLE: &str = concat!(
@@ -143,8 +143,8 @@ pub(super) fn strategy_brief(top: &Path, run: &Value, involvement: &str, detail:
         .flatten()
         .map(|q| {
             format!(
-                "- {}: {}",
-                cut_line(q["text"].as_str().unwrap_or("").lines().next().unwrap_or("")),
+                "- {}\n  Answer: {}",
+                q["text"].as_str().unwrap_or("").trim().replace('\n', "\n  "),
                 q["answer"].as_str().unwrap_or("unanswered")
             )
         })
@@ -181,6 +181,7 @@ pub(super) fn strategy_show(top: &Path, kind: &str, id: &str) -> Result<Value, F
     let (record, links) = match kind {
         "task" => {
             let Some(t) = all.iter().find(|t| t["id"] == id) else { return err("E7023", format!("unknown task {id}")) };
+            crate::board::task_model::refuse_damaged(t)?;
             let runs: Vec<&Value> = t["runs"].as_array().map(|rs| rs.iter().map(|r| &r["id"]).collect()).unwrap_or_default();
             (compact_task(t), json!({"feature": t["feature"], "milestone": t["milestone"], "dependsOn": t["dependsOn"], "runs": runs}))
         }
@@ -206,6 +207,7 @@ pub(super) fn strategy_show(top: &Path, kind: &str, id: &str) -> Result<Value, F
 /// `strategy show note` (D-101): a task's notes in full, named by number (`3,7..9`) or `all`.
 pub(super) fn strategy_note_show(top: &Path, tid: &str, notes: &str) -> Result<Value, Failure> {
     let Some(t) = all_tasks(top)?.into_iter().find(|t| t["id"] == tid) else { return err("E7023", format!("unknown task {tid}")) };
+    crate::board::task_model::refuse_damaged(&t)?;
     let all = t["notes"].as_array().cloned().unwrap_or_default();
     if all.is_empty() {
         return err("E7001", format!("task {tid} has no notes"));
@@ -389,7 +391,7 @@ fn with_part(item: &Value, field: &str, text: &[char], a: usize, b: usize) -> Va
     item
 }
 /// `--from <n>` after a list of notes or steps: where the first one's text starts.
-fn from_flag(rest: &[&str]) -> Result<usize, Failure> {
+pub(crate) fn from_flag(rest: &[&str]) -> Result<usize, Failure> {
     match rest {
         [] => Ok(0),
         ["--from", n] => n.parse().map_err(|_| Failure("E7001 --from takes a character number, as a `Next:` line gives it".into(), 1)),
@@ -468,7 +470,7 @@ pub fn strategy_command(top: &Path, rid: &str, a: &[&str], input: &mut dyn FnMut
                 return err("E7001", "strategy note needs the reply in `text`");
             }
             // The agent sends the task server a message; the run waits for the human.
-            let sent = tasks::send(top, json!({"kind":"strategy_note","run":rid,"text":text}))?;
+            let sent = tasks::send(top, json!({"kind":"strategy_note","run":rid,"text":text,"session":super::runs::agent_session()}))?;
             if !tasks::applied(top, &sent) {
                 return Ok(format!("{}\n", tasks::QUEUED));
             }
@@ -478,7 +480,7 @@ pub fn strategy_command(top: &Path, rid: &str, a: &[&str], input: &mut dyn FnMut
             wait_strategy(top, rid, Some(super::delivery::wait_limit()))
         }
         ["strategy", "wait"] => wait_strategy(top, rid, Some(super::delivery::wait_limit())),
-        ["strategy", kind @ ("task" | "feature" | "milestone" | "vision"), rest @ ..] => {
+        ["strategy", kind @ ("task" | "feature" | "milestone" | "vision" | "decision"), rest @ ..] => {
             if rest.first().is_some_and(|w| w.starts_with("--")) {
                 return err(
                     "E7015",
@@ -497,7 +499,7 @@ pub fn strategy_command(top: &Path, rid: &str, a: &[&str], input: &mut dyn FnMut
                 _ => {
                     return usage(concat!(
                         "strategy task|feature|milestone [<id>] with the fields as JSON in `text`, ",
-                        "or strategy vision with the new text in `text`",
+                        "strategy vision with the new text in `text`, or strategy decision with the entry in `text`",
                     ));
                 }
             };
@@ -507,7 +509,8 @@ pub fn strategy_command(top: &Path, rid: &str, a: &[&str], input: &mut dyn FnMut
             }
             // Checked now as the request would be; applied only when the human approves.
             let question = tasks::proposal(top, rid, kind, id, &text)?;
-            let sent = tasks::send(top, json!({"kind":"strategy_propose","run":rid,"question":question}))?;
+            let sent =
+                tasks::send(top, json!({"kind":"strategy_propose","run":rid,"question":question,"session":super::runs::agent_session()}))?;
             if !tasks::applied(top, &sent) {
                 return Ok(format!("{}\n", tasks::QUEUED));
             }
@@ -625,12 +628,29 @@ mod tests {
         assert!(unknown.starts_with("E7023") && unknown.contains("unknown task t2"), "{unknown}");
     }
 
+    #[test]
+    fn a_damaged_tasks_conversation_is_an_error_not_empty() {
+        let task = json!({"id": "t1", "column": "backlog", "notes": [], "runs": []});
+        let root = crate::testing::Scratch::new().with(&[(".solace/board/t1.json", &task.to_string())]);
+        adopt_tasks(&root, &root).unwrap();
+        crate::testing::damage_local_file(&root, "t1");
+        let errors = [
+            super::strategy_note_show(&root, "t1", "all").unwrap_err().0,
+            super::run_with_steps(&root, "t1", "r1").unwrap_err().0,
+            super::strategy_show(&root, "task", "t1").unwrap_err().0,
+        ];
+        for e in errors {
+            assert!(e.contains("can't be read"), "{e}");
+        }
+    }
+
 
 }
 
 /// A task's run without its `log`, and its transcript's steps without token usage.
 fn run_with_steps(top: &Path, tid: &str, rid: &str) -> Result<(Value, Vec<Value>), Failure> {
     let Some(t) = all_tasks(top)?.into_iter().find(|t| t["id"] == tid) else { return err("E7023", format!("unknown task {tid}")) };
+    crate::board::task_model::refuse_damaged(&t)?;
     let Some(mut run) = t["runs"].as_array().and_then(|rs| rs.iter().find(|r| r["id"] == rid)).cloned() else {
         return err("E7023", format!("task {tid} has no run {rid}"));
     };
@@ -661,7 +681,7 @@ fn run_header(run: &Value) -> String {
 }
 
 pub(super) fn start_strategy(top: PathBuf, rid: String) {
-    start_workspace_agent(top, rid, strategy_brief);
+    start_workspace_agent(top, rid, strategy_brief, false);
 }
 
 /// A design run's role (Spec 15 §6, D-240).
@@ -744,6 +764,16 @@ pub(super) fn design_brief(top: &Path, run: &Value, _involvement: &str, _detail:
     if !notes.is_empty() {
         out += &format!("\nNotes so far:\n{}\n", notes.join("\n"));
     }
+    match crate::design::saved_by_run(top, run["id"].as_str().unwrap_or("")) {
+        Ok(saved) if saved.is_empty() => {}
+        Ok(saved) => out += &format!("\nDesign changes this conversation already saved; don't make them again:\n{}\n", saved.join("\n")),
+        Err(e) => {
+            out += &format!(
+                "\nThe design changes this conversation already saved could not be listed ({}). Read a design before changing it.\n",
+                e.0
+            )
+        }
+    }
     out
 }
 
@@ -751,8 +781,9 @@ type Brief = fn(&Path, &Value, &str, &str, &str) -> String;
 
 /// Runs workspace run `rid`'s agent with `brief` until it exits. It always
 /// starts a fresh conversation, in a folder beside the run's log, removed after.
-fn workspace_process(top: &Path, rid: &str, brief: Brief) -> Result<(), Failure> {
-    let Some(run) = tasks::strategy_run(top, rid) else { return err("E7023", format!("unknown run {rid}")) };
+/// A `retry` after a server restart is logged once its agent has launched.
+fn workspace_process(top: &Path, rid: &str, brief: Brief, retry: bool) -> Result<(), Failure> {
+    let run = tasks::strategy::read_run_with_retry(top, rid, "run")?;
     if run["state"] == "ended" {
         return Ok(());
     }
@@ -766,11 +797,20 @@ fn workspace_process(top: &Path, rid: &str, brief: Brief) -> Result<(), Failure>
     let detail = super::setup::detail(&config);
     let asking = super::setup::asking(&config);
     let prompt = brief(top, &run, involvement, detail, asking);
-    super::delivery::mark_strategy_brief(top, &run)?;
+    let session = crate::unique_id();
+    super::delivery::mark_strategy_brief(top, &run, &session)?;
     let kind = run["kind"].as_str().unwrap_or(crate::board::roles::STRATEGY_RUN);
-    let launched = spawn_agent(top, &dir, &log, &m, &prompt, &[], None, persists(&m), [kind, rid], timeout);
+    crate::board::run_log::started(None, &run);
+    let launched = spawn_agent(top, &dir, &log, &m, &prompt, &[], None, persists(&m), [kind, rid, &session], timeout);
     let supervised = launched.and_then(|mut child| {
-        supervise(Watch::Strategy(top), rid, &mut child, &log, &m, false, false, Duration::from_secs(timeout), GRACEFUL_EXIT)
+        if retry {
+            crate::board::run_log::retried(None, &run, crate::board::run_log::SERVER_RESTARTED);
+        }
+        let supervised =
+            supervise(Watch::Strategy(top), rid, &mut child, &log, &m, false, false, Duration::from_secs(timeout), GRACEFUL_EXIT);
+        // After a launch that failed, the log can still be the agent's before, already counted.
+        super::tokens::agent_ended(&log, super::runs::agent_of(&m), Some(&dir), false);
+        supervised
     });
     let outcome = tasks::strategy_run(top, rid).and_then(|r| r["outcome"].as_str().map(String::from));
     // An agent that replied in plain text took its turn: its reply answers like
@@ -780,33 +820,23 @@ fn workspace_process(top: &Path, rid: &str, brief: Brief) -> Result<(), Failure>
         _ => outcome,
     };
     agents::after_run(&m, &log, run["started"].as_u64().unwrap_or(0), outcome.as_deref());
+    if let Some(ended) = tasks::strategy_run(top, rid).filter(|r| r["state"] == "ended") {
+        crate::board::run_log::ended(None, &ended);
+    }
     if dir.exists() {
-        fs::remove_dir_all(&dir)?;
+        super::claude_sign_in::remove_run_folder(&dir, None, rid)?;
     }
     supervised.map(drop)
 }
 
-/// Launches a workspace run's agent on its own thread. A plain-text reply is
-/// its turn: a fresh agent, briefed with every note, takes the next one.
-fn start_workspace_agent(top: PathBuf, rid: String, brief: Brief) {
-    std::thread::spawn(move || {
-        let result = (|| {
-            let mut result = workspace_process(&top, &rid, brief);
-            while let Err(Failure(_, REPLIED)) = result {
-                wait_strategy(&top, &rid, None)?;
-                result = workspace_process(&top, &rid, brief);
-            }
-            result
-        })();
-        if let Err(e) = result {
-            let _ = Watch::Strategy(&top).fail(&rid, &e.0);
-        }
-    });
+/// Launches a workspace run's agent on its own thread.
+fn start_workspace_agent(top: PathBuf, rid: String, brief: Brief, retry: bool) {
+    std::thread::spawn(move || run_workspace_agents(&top, &rid, brief, retry));
 }
 
 /// Launches design run `rid`'s agent (D-240) on its own thread.
 pub(super) fn start_design(top: PathBuf, rid: String) {
-    start_workspace_agent(top, rid, design_brief);
+    start_workspace_agent(top, rid, design_brief, false);
 }
 
 /// Waits until design run `rid`'s agent may act, taking no project lock.
@@ -816,16 +846,15 @@ pub(crate) fn design_guard(top: &Path, rid: &str, a: &[&str]) -> Result<(), Fail
 
 fn run_guard(top: &Path, rid: &str, a: &[&str], kind: &str) -> Result<(), Failure> {
     loop {
-        let Some(run) = tasks::strategy_run(top, rid) else {
-            return err("E7023", format!("unknown {kind} run {rid}: {}", tasks::strategy::unknown_run_reason(top, rid)));
-        };
+        let run = tasks::strategy::read_run_with_retry(top, rid, &format!("{kind} run"))?;
         if run["state"] == "ended" {
             // A late proposal is still sent, so the run's notes keep it.
-            if kind == "strategy" && matches!(a, ["strategy", "task" | "feature" | "milestone" | "vision", ..]) {
+            if kind == "strategy" && matches!(a, ["strategy", "task" | "feature" | "milestone" | "vision" | "decision", ..]) {
                 return Ok(());
             }
             return err("E7003", format!("{}. Stop now.", super::task_model::ended_text(&run)));
         }
+        super::runs::refuse_replaced_agent(&run)?;
         if run["state"] == "waiting" && a.first() != Some(&kind) {
             if !tasks::serving(top) {
                 return err("E7003", "the run waits for the human and no board server is running; stop now");
@@ -860,12 +889,11 @@ fn wait_run(top: &Path, rid: &str, limit: Option<Duration>, kind: &str) -> Out {
                 format!("Still waiting for the human. Call `{kind} wait` to keep waiting; it sends nothing.\n")
             });
         }
-        let Some(run) = tasks::strategy_run(top, rid) else {
-            return err("E7023", format!("unknown {kind} run {rid}: {}", tasks::strategy::unknown_run_reason(top, rid)));
-        };
+        let run = tasks::strategy::read_run_with_retry(top, rid, &format!("{kind} run"))?;
         if run["state"] == "ended" {
             return Ok(format!("The {kind} run has ended. Stop now, without further calls.\n"));
         }
+        super::runs::refuse_replaced_agent(&run)?;
         if let Some(reply) = super::delivery::claim_strategy_reply(top, rid)? {
             return Ok(reply);
         }
@@ -887,7 +915,7 @@ pub(crate) fn design_command(top: &Path, rid: &str, a: &[&str], input: &mut dyn 
                 return err("E7001", "design note needs the reply in `text`");
             }
             // The agent sends the task server a message; the run waits for the human.
-            let sent = tasks::send(top, json!({"kind":"strategy_note","run":rid,"text":text}))?;
+            let sent = tasks::send(top, json!({"kind":"strategy_note","run":rid,"text":text,"session":super::runs::agent_session()}))?;
             if !tasks::applied(top, &sent) {
                 return Ok(format!("{}\n", tasks::QUEUED));
             }
@@ -935,7 +963,7 @@ pub(crate) fn design_command(top: &Path, rid: &str, a: &[&str], input: &mut dyn 
 
 /// Launches notes run `rid`'s agent on its own thread.
 pub(super) fn start_notes(top: PathBuf, rid: String) {
-    start_workspace_agent(top, rid, notes_brief);
+    start_workspace_agent(top, rid, notes_brief, false);
 }
 
 /// A notes run's prompt: the release, the draft already saved, and how to save it.
@@ -993,10 +1021,40 @@ pub(super) fn notes_command(top: &Path, rid: &str, a: &[&str], input: &mut dyn F
 
 /// Launches system review run `rid`'s agent on its own thread.
 pub(super) fn start_system_review(top: PathBuf, rid: String) {
-    start_workspace_agent(top, rid, crate::system_reviews::brief);
+    start_workspace_agent(top, rid, crate::system_reviews::brief, false);
 }
 
 /// Waits until system review run `rid`'s agent may act, taking no project lock.
 pub(super) fn system_review_guard(top: &Path, rid: &str, a: &[&str]) -> Result<(), Failure> {
     run_guard(top, rid, a, "review")
+}
+
+/// Goes on with conversation `run` after a server restart. With `retry`, its
+/// first agent takes up the message the restart interrupted.
+pub(super) fn resume_conversation(top: PathBuf, run: &Value, retry: bool) {
+    let brief = if run["kind"] == crate::board::roles::DESIGN_RUN { design_brief } else { strategy_brief };
+    start_workspace_agent(top, run["id"].as_str().unwrap_or("").to_string(), brief, retry);
+}
+
+/// Runs a workspace run's agents until it ends, waiting for the human
+/// first when it is their turn. A plain-text reply is the agent's turn: a
+/// fresh agent, briefed with every note, takes the next one. Only the first
+/// agent can be a `retry` of a message a server restart interrupted.
+fn run_workspace_agents(top: &Path, rid: &str, brief: Brief, mut retry: bool) {
+    let result = (|| loop {
+        if tasks::strategy::read_run_with_retry(top, rid, "run")?["state"] == "waiting" {
+            wait_strategy(top, rid, None)?;
+        }
+        match workspace_process(top, rid, brief, std::mem::take(&mut retry)) {
+            Err(Failure(_, REPLIED)) => {}
+            done => return done,
+        }
+    })();
+    if let Err(e) = result {
+        let _ = Watch::Strategy(top).fail(rid, &e.0, crate::board::run_log::RunFailure::Solace);
+    }
+    if let Some(run) = tasks::strategy_run(top, rid).filter(|r| r["state"] == "ended") {
+        let m = system().and_then(|config| chosen_model(&config, &run)).unwrap_or_default();
+        super::run_usage::ended(top, &[run], 0, &m);
+    }
 }

@@ -297,6 +297,12 @@ unwatched   = ["priv/generated/"]          # files Solace doesn't watch or searc
 [commands]                                # commands agents may run
 smoke = { run = ["gleam", "run", "-m", "smoke"], timeout = 60 }
 e2e   = { run = ["npx", "playwright", "test"], timeout = 600, checks = ["api.handle"] }
+
+[error_log]                               # in the top folder's file
+review_all_workspaces = true              # an Error Logs review reads every workspace's entries on this computer
+
+[usage]                                   # in the top folder's file
+review = true                             # offers the Usage review, which suggests improvements to Solace itself
 ```
 
 A command with `checks` is a test suite outside `gleam test`; `checks` names the entry points it drives (`"*"` for all; a `gleam run -m <module>` command adds that module's `main`). Solace tells agents when a change reaches a suite, and never runs it unasked.

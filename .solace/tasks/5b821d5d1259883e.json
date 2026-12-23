@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nWhen a task is opened, the page sometimes asks for it under a project it isn't stored in. The server answers \"unknown task\" for a task that exists. This adds false refusals to the error log, and the request is wasted.\n\n## Evidence\n5 refusals with code E7001 from `board::server.respond`, all in this workspace. First 2026-12-18T18:41:20Z, last 2026-12-18T20:43:47Z. Four in version 0.2.10 and one in 0.2.11.\n\n| Time (2026-12-18) | Task | Asked for under |\n|---|---|---|\n| 18:41:20Z | task:5e641d1c19e50771 | the root |\n| 18:49:09Z | task:aa3b39626f2bd386 | solace-cli |\n| 18:57:35Z | task:ebaeed0088818ba8 | solace-app |\n| 18:58:58Z | task:9eb0ae32fe3ea909 | solace-cli/frontend |\n| 20:43:47Z | task:bc9d1d03683d9560 | solace-cli |\n\n- All five tasks exist. Investigate was pressed on task:ebaeed0088818ba8 four seconds after its refusal.\n- **Not seen in 0.2.12, the current version**, but the log holds almost no activity from it, and the code below is still there.\n\n## Cause\n**Confirmed in the code:**\n- `<solace-task>` gets the task and its project as two attributes, `task` and `base`. In `solace_task.connection_events`, a change to either one calls `open`, which asks for the task at once.\n- So when the open task changes to one in another project, the first attribute to change sends a request that pairs one task with the other's project. The second change then sends the right request.\n- `board::task_model.task` refuses a task whose home is another project with E7001 \"unknown task\".\n- The reply to the first request is dropped by its `generation` number once the second request is sent, so the human most likely sees nothing wrong.\n\n**Not confirmed:** that all five refusals came from switching between tasks this way. The log doesn't say which page sent a request.\n\n## Wanted\n- Switching to a task in another project sends one request for the task and one for the workflow, both for the right project.\n- Suggestion only: wait until all attributes of one update have arrived before asking, or have the host pass the task and its project as one value. The Board and Strategy pages both use this element.\n\n## Risks to handle\n- A task that moves to another project while it is open must still be followed.\n- Changing only the task, or only the project, must still load the right one.\n\n## Done when\n- A test switches from a task in one project to a task in another, and finds no request that pairs one task with the other's project. It fails on the old code.\n- Tests show that switching within one project, and a task moving to another project, still work.",
+  "closedTime": 1797983127,
+  "column": "complete",
+  "createdTime": 1797924737,
+  "dependsOn": [],
+  "feature": "ff5e63eb57d89470",
+  "home": "solace-cli/components",
+  "id": "5b821d5d1259883e",
+  "links": [],
+  "milestone": null,
+  "rank": 136.0,
+  "scope": [
+    "solace-cli/components"
+  ],
+  "title": "task details: no request for a task in the wrong project"
+}

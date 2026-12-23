@@ -60,6 +60,12 @@ steps   = [
 [releases]                       # a passed build's artifacts (D-247)
 output    = "build-output"       # inside the root, never under .solace/
 read_only = true                 # agents read it, never write it
+
+[error_log]                      # reading Solace's error log (D-266)
+review_all_workspaces = false    # true: an Error Logs review reads every workspace's entries
+
+[usage]                          # how Solace itself is used (D-270)
+review = false                   # true: offers the Usage review; for Solace's own project
 ```
 
 `checks` (optional, D-44) marks a command as a test suite outside `gleam test` and lists the entry points it drives, by symbol name, or `"*"` for all. For `gleam run -m <module>`, that module's `main` is added, so `checks = []` is enough. A suite's reach is everything its entry points can run. `test`, `impact` and a submit's note name a suite that reaches a change ("Also reached: e2e (`run e2e`)"); Solace never runs a suite unasked. `checks` that isn't an array of strings is invalid (`E6020`).

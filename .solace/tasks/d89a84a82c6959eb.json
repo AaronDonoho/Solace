@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nThe migration acceptance tests write into the computer's real error log. Every entry of severity **error** now in the log is one of their deliberate crashes, so a real error would be hard to spot, and the entries use up the log's limited space.\n\n## Evidence\n- 69 errors with no error code: 46 from the `adopt:1` and `adopt:2` fail points, and 23 from `undo:1`. Each is a crash in `migrate.fail_point`.\n- First 2026-12-18T00:35:42Z, last 2026-12-18T11:32:45Z. Versions 0.2.7, 0.2.8 and 0.2.9. No task or run is named.\n- None yet in 0.2.10, the current version, but the cause is still in the code. The log doesn't show whether the tests have run since.\n- The same runs very likely add most of the 225 `server started` events and the 102 stops for a migration. Those entries come from short-lived workspaces, and many fall at the same times as the crashes.\n- task:eb6e57502e71b7eb required that tests don't write to the human's real log. It was completed at 2026-12-18T00:55:34Z, and the problem was seen after it was completed.\n\n## Cause (confirmed in the code)\n- `error_log.folder` puts the log beside the settings file from `board::setup.config_path`: `SOLACE_CONFIG`, or the one in the home folder. Its `cfg!(test)` guard covers only unit tests, not the built program that the acceptance tests start.\n- `solace-cli/tests/board_acceptance.py`, `view_acceptance.py` and `workspace_acceptance.py` set `SOLACE_CONFIG` to a file of their own. `migrate_acceptance.py` never does: `cli`, `serve`, `fail_after` and the server started in `test_one_operation_at_a_time_and_not_while_served` all use the inherited environment.\n- `integration::acceptance.acceptance` and `tests/run_parallel.py` don't set it either.\n\n## Wanted\n- Every program `migrate_acceptance.py` starts uses a settings file in a temporary folder outside the repo and the copy, because the tests compare snapshots of those.\n- Suggestion only: `run_parallel.py` could also give each test its own `SOLACE_CONFIG`, so a new test file can't repeat this.\n\n## Done when\n- A run of the migration tests adds nothing to the real log.\n- A test shows that the deliberate crash is logged in the test's own folder.\n\nEntries already in the log need no cleanup. They drop out as it fills.",
+  "closedTime": 1797621197,
+  "column": "complete",
+  "createdTime": 1797619075,
+  "dependsOn": [],
+  "feature": "ff5e63eb57d89470",
+  "home": "solace-cli",
+  "id": "d89a84a82c6959eb",
+  "links": [],
+  "milestone": null,
+  "rank": 494.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "tests: migration tests write to the real error log"
+}

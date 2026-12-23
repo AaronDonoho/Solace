@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "### Summary\nShow the desktop app's version in the title at the top of its windows.\n\n- **The Solace project:** when the open project's folder is named \"solace\", the title is the folder name and the version: `solace - 0.2.10`. The name comparison ignores upper and lower case, so `Solace` and `SOLACE` count too.\n- **Any other project:** the folder name, then the app's name and version: `Project A - Solace 0.2.10`.\n- **The start window**, where a project is chosen: `Solace - 0.2.10`.\n\nThe version is the running desktop app's own version, read from the app, so a new release shows its new number without anyone editing the title.\n\n### Assumptions\n- The Solace project is recognized by its folder name only. Another project in a folder named \"solace\" gets the short title, and a copy of Solace in a folder with a different name gets the long one.\n- The folder name is shown as it is spelled on disk, so a folder named `Solace` shows `Solace - 0.2.10`.\n- A project folder with no name (the root of a drive) shows `Solace - 0.2.10`, as it falls back to \"Solace\" today.\n\n### Done when\n- Tests cover the titles for a folder named `solace`, the same name in different case, another project, and a folder with no name.\n- The start window's title includes the version.\n- No version number is written by hand in a title.\n\n### Detail for later agents\n- `crate.workspace_title` makes a project window's title and `crate.open_board_window` sets it. `crate.workspace_title_test` expects today's titles and needs updating.\n- The start window's title is fixed text in `solace-app/tauri.conf.json`, which also holds the app's version.\n- A cursory suggestion, not a prescription: read the version from Tauri's package info and pass it to `workspace_title`, and set the start window's title from the same value during setup.",
+  "closedTime": 1797620133,
+  "column": "complete",
+  "createdTime": 1797619682,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-app",
+  "id": "32528623e0fd8138",
+  "links": [],
+  "milestone": null,
+  "rank": 13.0,
+  "scope": [
+    "solace-app"
+  ],
+  "title": "desktop app: version in the window title"
+}

@@ -1,0 +1,19 @@
+{
+  "archivedTime": null,
+  "body": "Minor, non-blocking findings from reviews, one note each, filed when the reviewed task was completed.",
+  "closedTime": null,
+  "column": "planning",
+  "createdTime": 1797590907,
+  "dependsOn": [],
+  "feature": "5e66292c378e750b",
+  "home": "solace-cli",
+  "id": "c0b187c46544e860",
+  "links": [],
+  "milestone": null,
+  "rank": 493.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "techDebt": true,
+  "title": "Plan usage in the menu: Tech Debt"
+}

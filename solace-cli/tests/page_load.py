@@ -1,10 +1,12 @@
-"""Browser load check: the built pages load, and their records arrive.
+"""Browser load check: the built pages load, their records arrive, and only the
+page shown is counted as used.
 
 Usage: page_load.py
 SOLACE_TEST_BIN names the solace binary; without it, the script rebuilds the
 frontend bundle, then the binary, because the pages are built into the binary.
 Setup (once, by the human): pip install playwright; playwright install chromium.
 """
+import json
 import sys
 
 from layout_audit import Fixture, READY, built_binary
@@ -105,12 +107,20 @@ def seed(fixture):
     fixture.api('PATCH', base, {'feature': feature['id']})
     if fixture.api('GET', base)['column'] == 'backlog':
         fixture.api('POST', base + '/actions', {'action': 'plan'})
-    return task
+    return task, feature
 
 
-def check_page(browser, fixture, label, url, ready, text):
+def pages_counted(fixture):
+    """The pages the record of use says were shown, in order."""
+    months = sorted((fixture.root/'.git/log/usage').glob('*.jsonl'))
+    uses = [json.loads(line) for month in months for line in month.read_text().splitlines() if line]
+    return [use['page'] for use in uses if use['event'] == 'page']
+
+
+def check_page(browser, fixture, label, url, ready, text, counted):
     from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
     errors = []
+    before = len(pages_counted(fixture))
     context = browser.new_context(viewport=VIEWPORT, color_scheme='light')
     context.add_init_script(WATCH_WORKERS)
     page = context.new_page()
@@ -131,6 +141,9 @@ def check_page(browser, fixture, label, url, ready, text):
     errors.extend(worker_errors(page))
     if errors:
         fail(f'{label}: {errors_seen(errors)}')
+    shown = pages_counted(fixture)[before:]
+    if shown != [counted]:
+        fail(f'{label}: counted {shown} as shown, not only {counted!r}')
     print(f'page_load: {label}: {text!r} shown, no console or worker errors')
     page.close()
     context.close()
@@ -144,13 +157,15 @@ def main():
     fixture = Fixture(built_binary())
     try:
         fixture.start()
-        task = seed(fixture)
+        task, feature = seed(fixture)
         pages = [
-            ('Board', '/', '.lane', task['title']),
-            ('Strategy features', '/strategy?tab=features', 'button', 'Layout pass'),
-            ('Strategy roadmap', '/strategy?tab=roadmap', '.milestone h3 .toggle', '1.0 Beta'),
-            ('System Review', '/system-review', '.review-start', 'Run review'),
-            ('Delivery', '/delivery', '.build-start', 'No builds yet.'),
+            ('Board', '/', '.lane', task['title'], 'board'),
+            ('Strategy features', '/strategy?tab=features', 'button', 'Layout pass', 'strategy'),
+            ('Strategy roadmap', '/strategy?tab=roadmap', '.milestone h3 .toggle', '1.0 Beta', 'strategy'),
+            ('System Review', '/system-review', '.review-start', 'Run review', 'system review'),
+            ('Delivery', '/delivery', '.build-start', 'No builds yet.', 'delivery'),
+            ('Task link', f'/task/{task["id"]}', '.lane', task['title'], 'board'),
+            ('Feature link', f'/feature/{feature["id"]}', 'button', 'Layout pass', 'strategy'),
         ]
         with sync_playwright() as pw:
             try:

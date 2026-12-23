@@ -19,6 +19,54 @@ export function guard(root) {
   copy(root);
 }
 
+// Errors in the pages go to the server's error log (D-266): a script error, a rejection nothing caught, and a
+// request that got no reply. While the server can't be reached, reports wait, a few at most, for the next request
+// that gets a reply, so a report never causes another one and nothing is tried again on a timer. Each distinct
+// error is sent once; the server counts its repeats across pages.
+const HELD = 20;
+const DISTINCT = 200;
+export function report_errors(win = globalThis) {
+  const send = win.fetch.bind(win);
+  const held = [];
+  const seen = new Set();
+  // The failures of requests already reported: a page that doesn't catch one rejects with the same error.
+  const unanswered = new WeakSet();
+  let reachable = true;
+  const hold = report => { if (held.length < HELD) held.push(report); };
+  const post = report => send('/page-errors', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(report) })
+    .catch(() => { reachable = false; hold(report); });
+  const report = r => {
+    const key = `${r.kind}|${r.message}|${r.where}`;
+    if (seen.has(key) || seen.size >= DISTINCT) return;
+    seen.add(key);
+    if (reachable) post(r);
+    else hold(r);
+  };
+  // A path without its origin or query, which can carry what a page searched for.
+  const place = url => {
+    if (!url) return '';
+    try { return new URL(String(url), 'http://page').pathname; } catch { return ''; }
+  };
+  win.fetch = (input, init) => send(input, init).then(
+    reply => {
+      if (!reachable) { reachable = true; held.splice(0).forEach(post); }
+      return reply;
+    },
+    error => {
+      reachable = false;
+      if (Object(error) === error) unanswered.add(error);
+      const method = init?.method || input?.method || 'GET';
+      report({ kind: 'request', message: `no reply: ${method} ${place(input?.url ?? input)}`, where: place(win.location?.href) });
+      throw error;
+    });
+  win.addEventListener('error', e =>
+    report({ kind: 'script', message: String(e.message || 'script error'), where: `${place(e.filename)}:${e.lineno || 0}:${e.colno || 0}` }));
+  win.addEventListener('unhandledrejection', e => {
+    if (unanswered.has(e.reason)) return;
+    report({ kind: 'script', message: `unhandled rejection: ${e.reason?.message ?? e.reason}`, where: place(win.location?.href) });
+  });
+}
+
 const inEditor = e => !!e.composedPath?.().some(n => n?.classList?.contains?.('md-editor'));
 
 // Copy keeps markdown: a selection that touches rendered markdown (.md, from the board's renderer) goes to the

@@ -97,7 +97,7 @@ pub fn op<R: Send + 'static>(top: &Path, f: impl FnOnce() -> Result<R, Failure> 
     match server_for(top) {
         Some(server) if server.thread != std::thread::current().id() => {
             let (reply, answer) = mpsc::channel();
-            let stopped = || Failure("the task server stopped".into(), 1);
+            let stopped = || crate::failure::fault("the task server stopped", "the task server stopped");
             server.jobs.send(Box::new(move || drop(reply.send(f())))).map_err(|_| stopped())?;
             answer.recv().map_err(|_| stopped())?
         }
@@ -128,8 +128,7 @@ pub fn send(top: &Path, mut m: Value) -> Result<PathBuf, Failure> {
 
 /// Ids sort in the order messages were sent.
 fn message_id() -> String {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    format!("{nanos:024}-{}", unique_id())
+    format!("{:024}-{}", crate::now_nanos(), unique_id())
 }
 
 pub(crate) fn server_lock(top: &Path) -> PathBuf {
@@ -152,7 +151,7 @@ pub fn deliver(top: &Path, mut m: Value) -> Result<(), Failure> {
     // nothing is settled here: `serve` settles what is left.
     let mut _held = None;
     if server_for(top).is_none() {
-        match fsx::try_lock_file(&server_lock(top)) {
+        match fsx::try_lock_file_within(&server_lock(top), LOCK_COPY_LIFE) {
             Ok(None) => {
                 let sent = send(top, m)?;
                 // Waits for as long as the server lives; if it stops, the message stays for the next `serve`.
@@ -193,7 +192,7 @@ pub const QUEUED: &str = "Recorded; it reaches the board when `solace serve` run
 /// `serve`, so the sender says that and returns instead of waiting forever for a
 /// server that will never apply it.
 pub fn applied(top: &Path, path: &Path) -> bool {
-    while path.exists() {
+    while !gone(path) {
         if !serving(top) {
             return false;
         }
@@ -215,63 +214,37 @@ fn drain_with(top: &Path, settle: bool) {
         entries.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     paths.sort();
     for p in paths {
-        let bytes = fs::read(&p);
-        let parsed = bytes.map_err(Failure::from).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| Failure(e.to_string(), 1)));
-        // A failure may be brief (`solace.toml` mid-save), so it is tried again a
-        // few times; nothing is written until an application succeeds.
-        let result = parsed.and_then(|m| {
-            let mut last = Ok(());
-            for attempt in 0..3 {
-                if attempt > 0 {
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-                let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(top, &m)))
-                    .unwrap_or_else(|_| Err(Failure("the message made the task server panic".into(), 1)));
-                last = applied.map(|entered| {
-                    if let Some(tid) = entered
-                        && settle
-                    {
-                        settle_later(top, tid);
-                    }
-                });
-                if last.is_ok() {
-                    break;
-                }
+        let mut m = None;
+        // A failure may be brief (`solace.toml` mid-save, a message's file missing
+        // for a moment), so it is tried again a few times; nothing is written until
+        // an application succeeds.
+        let mut result = read_and_apply(top, &p, &mut m, settle);
+        for _ in 0..2 {
+            if result.is_ok() {
+                break;
             }
-            if let Err(e) = &last {
-                flag_set_aside(top, &m, &e.0);
-            }
-            last
-        });
+            std::thread::sleep(Duration::from_millis(200));
+            result = read_and_apply(top, &p, &mut m, settle);
+        }
         match result {
             Ok(()) => drop(fs::remove_file(&p)),
-            // A message that can't be applied is set aside, never lost, and never tried again.
-            Err(e) => {
-                eprintln!("task message {}: {}", p.display(), e.0);
-                let dir = failed_dir(top);
-                if fs::create_dir_all(&dir).is_err() || fs::rename(&p, dir.join(p.file_name().unwrap())).is_err() {
-                    // Without a place to keep it, its text goes to the log before it goes.
-                    eprintln!("task message dropped: {}", fs::read_to_string(&p).unwrap_or_default());
-                    let _ = fs::remove_file(&p);
-                }
-            }
+            Err(e) => set_aside(top, &p, m.as_ref(), &e.0),
         }
     }
 }
 
 /// Tells the task, when it can be read, that a message for it was set aside, so
-/// a human learns that something an agent said never took effect.
-pub(crate) fn flag_set_aside(top: &Path, m: &Value, why: &str) {
-    let Some(tid) = m["task"].as_str().filter(|t| valid_id(t)) else { return };
+/// a human learns that something an agent said never took effect. Says whether
+/// the task was told.
+pub(crate) fn flag_set_aside(top: &Path, m: &Value, why: &str) -> bool {
+    let Some(tid) = m["task"].as_str().filter(|t| valid_id(t)) else { return false };
     let path = store_dir(top).join(format!("{tid}.json"));
-    let Ok(mut t) = read_task(top, &path) else { return };
+    let Ok(mut t) = read_task(top, &path) else { return false };
     let kind = m["kind"].as_str().unwrap_or("");
     let text = format!("A task message ({kind}) could not be applied and was set aside in .solace/tasks/inbox/failed: {why}");
-    let Ok(w) = flow(&scope::path(top, t["home"].as_str().unwrap_or("."))) else { return };
+    let Ok(w) = flow(&scope::path(top, t["home"].as_str().unwrap_or("."))) else { return false };
     let note = json!({"kind":"note","author":"solace","text":text,"flag":"a task message was set aside"});
-    if t["notes"].is_array() && message(&w, &mut t, &note).is_ok() {
-        let _ = write(top, &t);
-    }
+    t["notes"].is_array() && message(&w, &mut t, &note).is_ok() && write(top, &t).is_ok()
 }
 
 pub(crate) fn failed_dir(top: &Path) -> PathBuf {
@@ -294,7 +267,7 @@ pub(crate) fn settle_later(top: &Path, tid: String) {
         Ok(()) if settle_failed(&top, &tid) => clear_settle_failed(&top, &tid),
         Ok(()) => {}
         Err(e) => {
-            eprintln!("settling task {tid}: {}", e.0);
+            crate::error_log::error("tasks::server.settle_later", &format!("settling task {tid}"), Some(&e.0));
             flag_settle_failed(&top, &tid, &e.0);
         }
     };
@@ -329,6 +302,9 @@ pub(crate) fn apply(top: &Path, m: &Value) -> Result<Option<String>, Failure> {
             if run["inbox"].as_str().is_some_and(|last| last == id) {
                 return Ok(None);
             }
+            if !crate::tasks::strategy::from_current_agent(&run, m) {
+                return Ok(None);
+            }
             crate::board::delivery::record(&mut run, m, false);
             run["inbox"] = json!(id);
             put_run(top, &run)?;
@@ -355,7 +331,19 @@ pub(crate) fn apply(top: &Path, m: &Value) -> Result<Option<String>, Failure> {
         return Ok(None);
     }
     if m["kind"] == "system_review_findings" {
-        return crate::system_reviews::finish(top, m["run"].as_str().unwrap_or(""), &m["findings"]).map(|_| None);
+        return crate::system_reviews::finish(top, m["run"].as_str().unwrap_or(""), &m["findings"], &m["tooLittleUse"]).map(|_| None);
+    }
+    // The design version a run's agent was shown, which its next change is checked against.
+    if m["kind"] == "design_read" {
+        let rid = m["run"].as_str().unwrap_or("");
+        let Some(mut run) = crate::tasks::strategy::strategy_run(top, rid) else {
+            return board::err("E7023", format!("unknown run {rid}"));
+        };
+        if crate::tasks::strategy::from_current_agent(&run, m) {
+            run["design_reads"][m["design"].as_str().unwrap_or("")] = m["version"].clone();
+            put_run(top, &run)?;
+        }
+        return Ok(None);
     }
     // A strategy run's agent (D-93): its reply or proposal waits for the human,
     // whose next note or answer sets the run going again.
@@ -365,6 +353,9 @@ pub(crate) fn apply(top: &Path, m: &Value) -> Result<Option<String>, Failure> {
             return board::err("E7023", format!("unknown run {rid}"));
         };
         if run["inbox"].as_str().is_some_and(|last| last == id) {
+            return Ok(None);
+        }
+        if !crate::tasks::strategy::from_current_agent(&run, m) {
             return Ok(None);
         }
         let ended = run["state"] == "ended";
@@ -400,6 +391,9 @@ pub(crate) fn apply(top: &Path, m: &Value) -> Result<Option<String>, Failure> {
         }
         run["inbox"] = json!(id);
         put_run(top, &run)?;
+        if kind == "strategy_propose" && !ended {
+            crate::board::run_usage::asked(top, &m["question"]);
+        }
         return Ok(None);
     }
     let tid = m["task"].as_str().unwrap_or("");
@@ -420,6 +414,10 @@ pub(crate) fn apply(top: &Path, m: &Value) -> Result<Option<String>, Failure> {
     message(&w, &mut t, m)?;
     t["inbox"] = json!(id);
     write(top, &t)?;
+    let question = &m["question"];
+    if question.is_object() && t["questions"].as_array().is_some_and(|qs| qs.iter().any(|q| q["id"] == question["id"])) {
+        crate::board::run_usage::asked(top, question);
+    }
     Ok((!was_final && crate::board::task_model::column(&w, &t)["final"] == true).then(|| tid.to_string()))
 }
 
@@ -442,7 +440,7 @@ fn flag_settle_failed(top: &Path, tid: &str, why: &str) {
         write(&call, &t)
     });
     if let Err(e) = result {
-        eprintln!("recording the settling failure of task {tid}: {}", e.0);
+        crate::error_log::error("tasks::server.flag_settle_failed", &format!("recording the settling failure of task {tid}"), Some(&e.0));
     }
 }
 
@@ -469,7 +467,7 @@ fn clear_settle_failed(top: &Path, tid: &str) {
         write(&call, &t)
     });
     if let Err(e) = result {
-        eprintln!("clearing the settling failure of task {tid}: {}", e.0);
+        crate::error_log::error("tasks::server.clear_settle_failed", &format!("clearing the settling failure of task {tid}"), Some(&e.0));
     }
 }
 
@@ -541,3 +539,57 @@ pub(crate) fn between_operations<R>(f: impl FnOnce() -> R) -> R {
     let _applying = APPLYING.lock().unwrap_or_else(|e| e.into_inner());
     f()
 }
+
+/// Applies the message at `path`, reading it into `m` unless an earlier try did.
+fn read_and_apply(top: &Path, path: &Path, m: &mut Option<Value>, settle: bool) -> Result<(), Failure> {
+    let m = match m {
+        Some(m) => m,
+        None => m.insert(crate::jsonx::read(path)?),
+    };
+    let entered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(top, m)))
+        .unwrap_or_else(|_| Err(Failure("the message made the task server panic".into(), 1)))?;
+    if let Some(tid) = entered
+        && settle
+    {
+        settle_later(top, tid);
+    }
+    Ok(())
+}
+
+/// Sets aside the message at `path`, which can't be applied: never lost, and
+/// never tried again. `m` is `None` when it could not be read either.
+fn set_aside(top: &Path, path: &Path, m: Option<&Value>, why: &str) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if let Some(m) = m {
+        flag_set_aside(top, m, why);
+    }
+    crate::error_log::report(crate::error_log::Entry {
+        function: "tasks::server.set_aside",
+        message: format!("task message {name} set aside"),
+        cause: Some(why.to_string()),
+        action: m.and_then(|m| m["kind"].as_str()).map(String::from),
+        run: m.map(|m| crate::error_log::run_facts(m["task"].as_str(), &json!({"id": m["run"]}))),
+        ..Default::default()
+    });
+    let failed = failed_path(top, path);
+    if fs::create_dir_all(failed_dir(top)).is_err() || fs::rename(path, &failed).is_err() {
+        // Without a place to keep it, its text goes to the log before it goes.
+        let text = fs::read_to_string(path).unwrap_or_default();
+        crate::error_log::error_withholding("tasks::server.set_aside", "task message dropped", &text);
+        let _ = fs::remove_file(path);
+    }
+    // The file may be readable again by now, and then it names its task.
+    if m.is_none() && !crate::jsonx::read_opt(&failed).is_some_and(|m| flag_set_aside(top, &m, why)) {
+        crate::tasks::store::log(top, "", &json!({"unreadMessage": name}));
+    }
+}
+
+/// Whether the file at `path` is gone, not just missing for a moment.
+fn gone(path: &Path) -> bool {
+    matches!(crate::jsonx::look_again(|| Ok(path.exists().then_some(()))), Ok(None))
+}
+
+/// How long a program being started may hold a copy of this process's server
+/// lock: from its fork until its exec, longer on a busy computer. A lock held
+/// past this is a server's.
+const LOCK_COPY_LIFE: Duration = Duration::from_millis(500);

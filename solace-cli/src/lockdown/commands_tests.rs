@@ -252,3 +252,17 @@ fn a_long_log_keeps_its_head_and_tail() {
     assert_eq!(read_bounded(&dir.join("short.log"), max).unwrap(), b"short\n".to_vec());
 }
 
+/// A command and a probe get an empty input, not the one Solace reads. The
+/// test runs in a process whose own input is a pipe, so an inherited one shows.
+#[test]
+fn a_command_and_a_probe_get_an_empty_input() {
+    with_environment("lockdown::commands::tests::a_command_and_a_probe_get_an_empty_input", &[], |dir| {
+        let script = "if [ /dev/stdin -ef /dev/null ]; then echo empty; else echo inherited; fi";
+        let argv = ["sh", "-c", script].map(String::from);
+        let (_, _, command_input) = captured(dir, &argv, 20, false).unwrap();
+        assert_eq!(command_input, "empty\n");
+        let probe = run_probe(dir, prepared(dir, &argv, false).unwrap(), 20).unwrap();
+        assert_eq!(probe.output, "empty\n");
+    });
+}
+

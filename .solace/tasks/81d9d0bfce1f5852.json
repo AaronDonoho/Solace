@@ -1,0 +1,20 @@
+{
+  "archivedTime": null,
+  "body": "Add Codex as the second agent program that reports its plan usage, in the common format from task:b83f6a48da59c3d2. The menu needs no change.\n\n**What it does**\n- When Codex is signed in, Solace asks the Codex program for its limits: each one's length, percentage used and reset time. This makes no model call.\n- When Codex is not signed in or not installed, Solace doesn't ask, and Codex stays hidden.\n- If Codex doesn't answer or the answer can't be read, its percentages are unknown, never estimated. A slow answer doesn't hold up the pages.\n\n**Where it fits**\n`board::agents.codex_models` already talks to `codex app-server`; `account/rateLimits/read` is a further request to the same program.\n\n**Uncertain**\nThe answer's field names (`usedPercent`, `windowDurationMins`, `resetsAt`) come from other projects' code, not from official documentation. Confirm them against Codex itself. If no signed-in Codex is available to check with, say so in a note.\n\n**Done when**\nTests cover a normal answer, a missing limit, no answer, an unreadable answer, and Codex signed out or not installed.",
+  "closedTime": 1797590907,
+  "column": "complete",
+  "createdTime": 1797578999,
+  "dependsOn": [
+    "b83f6a48da59c3d2"
+  ],
+  "feature": "5e66292c378e750b",
+  "home": "solace-cli",
+  "id": "81d9d0bfce1f5852",
+  "links": [],
+  "milestone": null,
+  "rank": 492.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "usage: read Codex plan limits"
+}

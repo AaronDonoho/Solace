@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\n`run migration-browser` (`solace-cli/migration`) stops with `No Chromium browser installed; component browser check could not run` (2 of 2 runs on 0.2.13). On the same computer `run page_load` (`solace-cli`) opens Chromium through Playwright, a browser-testing tool.\n\nCause: `test/browser.py` looks only for a system-wide `chromium`, `chromium-browser`, `google-chrome`, `brave-browser` or `brave` on `PATH`. It never looks for Playwright's own copy. So the Migration page's browser test has no result on 0.2.13.\n\n## Wanted\nMake the test use the Chromium that Playwright installed, as `tests/draft_flow.py` in `solace-cli` does, so one browser install serves every browser test.\n\n## Done when\n- `run migration-browser` runs its checks on a computer that has only Playwright's Chromium, and prints its \"Component browser check passed\" line, or a real failure that is proposed as its own task.\n- With no browser at all it still fails with a message saying what to install, never as passed.",
+  "closedTime": 1798004860,
+  "column": "complete",
+  "createdTime": 1798001866,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-cli/migration",
+  "id": "1ad8cba5d4897c81",
+  "links": [],
+  "milestone": null,
+  "rank": 4.0,
+  "scope": [
+    "solace-cli/migration"
+  ],
+  "title": "The migration browser test can't find the browser the other tests use"
+}

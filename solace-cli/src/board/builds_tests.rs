@@ -606,3 +606,17 @@ fn a_build_on_the_static_erlang_names_a_nif_that_does_not_load() {
         }
     });
 }
+
+#[test]
+fn a_step_whose_task_is_damaged_files_no_second_one() {
+    let root = Scratch::new();
+    let step = json!({"project": ".", "name": "compile", "command": ["gleam", "build"], "state": "failed"});
+    save(&root, &json!({"id": "b-task", "state": "failed", "startedAt": 1, "endedAt": 2, "steps": [step]})).unwrap();
+    fs::create_dir_all(log_path(&root, "b-task", 0).parent().unwrap()).unwrap();
+    fs::write(log_path(&root, "b-task", 0), "first error\n").unwrap();
+    let task = file_task(&root, "b-task", "0", &json!({"body": "Fails"})).unwrap();
+    crate::testing::damage_local_file(&root, task["id"].as_str().unwrap());
+    let e = file_task(&root, "b-task", "0", &json!({"body": "Fails"})).unwrap_err().0;
+    assert!(e.contains("can't be read"), "{e}");
+    assert_eq!(crate::board::task_model::all_tasks(&root).unwrap().len(), 1);
+}

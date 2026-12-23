@@ -1,0 +1,20 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nWhen a Solace server starts, it ends every open Strategy and Design conversation with \"the Solace server restarted while an agent was working\". This includes one that was only waiting for the human. An ended conversation can't take new messages, and its unanswered proposals can no longer be approved.\n\nThis can happen while the desktop app is open: the app replaces a server that has exited, or that gives no healthy answer for about 30 seconds.\n\n## Wanted (settled with the human)\n- An open Strategy or Design conversation stays open after a restart, with its messages and unanswered proposals. A short note in it says the server restarted.\n- **If it was waiting for the human,** it keeps waiting. Their next message or answer starts a fresh agent, which is given the whole conversation so far.\n- **If the agent was working on a message,** Solace retries that message once by itself, with a fresh agent.\n- **If the server restarts again during that retry,** there is no second retry. The conversation stays open and waits for the human's next message.\n- A new message from the human gets its own single retry.\n\n## Risks to handle\n- The retry must be recorded on the run before its agent starts. Otherwise, a message that crashes the server could be retried forever.\n- The old agent may still be running: agents are in their own process groups and can outlive the server. It must be stopped, or refused, before a fresh one starts, so two agents never answer the same conversation.\n- A change the old agent already made must not be made twice. This matters most for Design, where a change is saved at once (D-243). The fresh agent needs to see what was already done.\n- An answer the human gave just before the restart must not be lost.\n\n## Where (for the agent)\n- `tasks::strategy.end_strategy_runs`, called from `board::server.serve`, ends the runs. It covers every kind in `RUN_KINDS`.\n- `board::strategy.start_workspace_agent` already starts a fresh agent with every note after a plain-text reply, so a restart can probably use the same path.\n- `board::delivery.mark_strategy_brief` and `claim_strategy_reply` track which messages the agent has been given.\n- The same startup runs after a migration step restarts the server. Check that it behaves sensibly there too.\n\n## Not included\n- Investigate, Assign and Review runs on tasks. They still stop and mark the task as needing attention.\n- System reviews and any other workspace run. They still end as they do now.\n\n## Done when\nTests cover, through the server's startup:\n- A waiting conversation is still open after a restart, and an unanswered proposal can be approved.\n- A conversation whose agent was working is retried once, and a second restart leaves it open and waiting with no new agent.\n- A new message after that gets its own retry.\n- An agent left over from the old server can't act on the conversation once the fresh one starts.\n- Task runs and system reviews end as before.",
+  "closedTime": 1797552625,
+  "column": "complete",
+  "createdTime": 1797528711,
+  "dependsOn": [
+    "7478965729680a66"
+  ],
+  "feature": "58abe9225f587932",
+  "home": "solace-cli",
+  "id": "78a346e8940de73a",
+  "links": [],
+  "milestone": null,
+  "rank": 483.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "runs: conversations survive a server restart"
+}

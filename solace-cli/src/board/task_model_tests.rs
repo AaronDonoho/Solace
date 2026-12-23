@@ -456,3 +456,130 @@ fn a_task_of_a_project_off_the_board_keeps_its_home() {
     assert_eq!(back.iter().map(|t| (t["id"].as_str(), t["noProject"].is_null())).collect::<Vec<_>>(), vec![(Some("t1"), true)]);
 }
 
+/// A task whose agent the restart stopped says why the server stopped, when known.
+#[test]
+fn a_restarted_tasks_note_gives_why_the_server_stopped() {
+    let root =
+        testing::Scratch::new().with(&[("gleam.toml", "name = \"p\"\nversion = \"1.0.0\"\n"), ("src/app.gleam", "pub fn main() { 1 }\n")]);
+    crate::import(&root).unwrap();
+    let task = r#"{"id":"t1","column":"assigned","home":".","runs":[{"id":"r1","kind":"investigate","state":"running"}],"notes":[]}"#;
+    fs::create_dir_all(store_dir(&root)).unwrap();
+    fs::write(store_dir(&root).join("t1.json"), task).unwrap();
+    recover_project(&root, false, Some("its window was closed")).unwrap();
+    let t = all_tasks(&root).unwrap().into_iter().find(|t| t["id"] == "t1").unwrap();
+    assert_eq!(t["attention"]["reason"], "the Solace server restarted while an agent was working because its window was closed");
+}
+
+/// A new task titled `title` with the note "Keep me": its id.
+fn noted_task(root: &Path, title: &str) -> String {
+    let t = api(root, "POST", "/tasks", json!({"title": title})).unwrap();
+    let id = t["id"].as_str().unwrap().to_string();
+    tasks::update(root, &id, |t| {
+        note(t, "human", None, "Keep me");
+        Ok(())
+    })
+    .unwrap();
+    id
+}
+
+/// D-269: whatever is wrong with the local file, a new title and an agent's
+/// note are refused with the reason and both files keep their bytes.
+#[test]
+fn a_change_to_a_task_with_a_damaged_local_file_is_refused() {
+    let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let id = noted_task(&p.root, "Fix checkout");
+    let path = store_dir(&p.root).join(format!("{id}.json"));
+    let (shared, whole) = (fs::read(&path).unwrap(), fs::read(local_path(&path)).unwrap());
+    for (bad, why) in
+        [("{", "EOF"), ("", "EOF"), ("null", "holds no task"), ("[]", "holds no task"), (r#"{"notes":"x"}"#, "`notes` is not a list")]
+    {
+        fs::write(local_path(&path), bad).unwrap();
+        let edit = api(&p.root, "PATCH", &format!("/tasks/{id}"), json!({"title": "Edited"})).unwrap_err().0;
+        let message = json!({"id": "m1", "kind": "note", "task": id, "author": "agent", "text": "Done"});
+        let noted = tasks::server::apply(&p.root, &message).unwrap_err().0;
+        for e in [edit, noted] {
+            assert!(e.contains("notes, questions and runs can't be read") && e.contains(why), "{bad}: {e}");
+        }
+        assert_eq!(fs::read_to_string(local_path(&path)).unwrap(), bad);
+        assert_eq!(fs::read(&path).unwrap(), shared, "{bad}");
+    }
+    fs::write(local_path(&path), whole).unwrap();
+    let t = api(&p.root, "PATCH", &format!("/tasks/{id}"), json!({"title": "Edited"})).unwrap();
+    assert_eq!((t["title"].as_str(), t["notes"][0]["text"].as_str()), (Some("Edited"), Some("Keep me")));
+}
+
+/// D-269: the damaged task keeps its card, and opening it says why it can't be read.
+#[test]
+fn a_task_with_a_damaged_local_file_is_listed_beside_the_others() {
+    let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let (bad, good) = (noted_task(&p.root, "Fix checkout"), noted_task(&p.root, "Add search"));
+    let column = task(&p.root, &bad).unwrap()["column"].clone();
+    testing::damage_local_file(&p.root, &bad);
+    let listed = api(&p.root, "GET", "/tasks", json!({})).unwrap();
+    let card = |id: &str| listed.as_array().unwrap().iter().find(|t| t["id"] == id).unwrap().clone();
+    assert_eq!((card(&bad)["title"].as_str(), &card(&bad)["column"]), (Some("Fix checkout"), &column));
+    assert_eq!(card(&good)["title"], "Add search");
+    let e = api(&p.root, "GET", &format!("/tasks/{bad}"), json!({})).unwrap_err().0;
+    assert!(e.contains("can't be read") && e.contains("EOF"), "{e}");
+    assert_eq!(api(&p.root, "GET", &format!("/tasks/{good}"), json!({})).unwrap()["notes"][0]["text"], "Keep me");
+}
+
+/// A local file readable again by the time a listed task is saved keeps its notes.
+#[test]
+fn a_task_listed_while_damaged_is_never_saved() {
+    let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let id = noted_task(&p.root, "Fix checkout");
+    let local = local_path(&store_dir(&p.root).join(format!("{id}.json")));
+    let whole = fs::read(&local).unwrap();
+    testing::damage_local_file(&p.root, &id);
+    let listed = all_tasks(&p.root).unwrap().remove(0);
+    fs::write(&local, &whole).unwrap();
+    let e = tasks::store::write(&p.root, &listed).unwrap_err().0;
+    assert!(e.contains("can't be read"), "{e}");
+    assert_eq!(fs::read(&local).unwrap(), whole);
+    assert_eq!(task(&p.root, &id).unwrap()["notes"][0]["text"], "Keep me");
+}
+
+/// D-269: a feature stays active while its damaged task is unfinished, and
+/// deleting it changes neither the feature nor any of its tasks.
+#[test]
+fn a_damaged_task_holds_its_feature() {
+    let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let f = tasks::strategy_api(&p.root, "POST", &["features"], json!({"title": "Search", "state": "active"})).map_err(|e| e.1.0).unwrap();
+    let fid = f["id"].as_str().unwrap();
+    let (bad, good) = (noted_task(&p.root, "Fix checkout"), noted_task(&p.root, "Add search"));
+    for id in [&bad, &good] {
+        api(&p.root, "PATCH", &format!("/tasks/{id}"), json!({"feature": fid})).unwrap();
+    }
+    testing::damage_local_file(&p.root, &bad);
+    tasks::update(&p.root, &good, |t| {
+        t["column"] = json!("complete");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(tasks::record(&p.root, "features", fid).unwrap()["state"], "active");
+
+    let files = || {
+        let shared = [&bad, &good].map(|id| store_dir(&p.root).join(format!("{id}.json")));
+        shared.map(|path| (fs::read(&path).unwrap(), fs::read(local_path(&path)).unwrap()))
+    };
+    let before = files();
+    let e = tasks::strategy_api(&p.root, "DELETE", &["features", fid], json!({})).unwrap_err().1.0;
+    assert!(e.contains("can't be read"), "{e}");
+    assert_eq!(files(), before);
+    assert!(tasks::record(&p.root, "features", fid).is_some());
+}
+
+#[test]
+fn splitting_an_old_task_leaves_a_damaged_local_file() {
+    let root = testing::Scratch::new();
+    let local = testing::damage_local_file(&root, "t1");
+    let path = store_dir(&root).join("t1.json");
+    let combined = json!({"id":"t1","title":"Old","column":"backlog","home":".","notes":[{"text":"private"}]}).to_string();
+    fs::write(&path, &combined).unwrap();
+    let e = tasks::store::split_legacy(&root).unwrap_err().0;
+    assert!(e.contains("can't be read"), "{e}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), combined);
+    assert_eq!(fs::read_to_string(&local).unwrap(), "{");
+}
+
