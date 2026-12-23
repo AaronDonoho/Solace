@@ -6,9 +6,11 @@
 #
 #   solace-desktop running <project>      prints the port of the server holding
 #                                         <project>; exits 1 when there is none
-#   solace-desktop serve <project> <port> runs `solace serve` in <project> until
-#                                         this script's input closes, which
-#                                         happens when the app stops or crashes
+#   solace-desktop serve <project> <port> [option...]
+#                                         runs `solace serve` in <project>, with
+#                                         the app's options, until this script's
+#                                         input closes, which happens when the
+#                                         app stops or crashes
 
 set -eu
 
@@ -26,7 +28,7 @@ if [ -n "$login_path" ]; then
 fi
 
 usage() {
-    echo "usage: solace-desktop running <project> | solace-desktop serve <project> <port>" >&2
+    echo "usage: solace-desktop running <project> | solace-desktop serve <project> <port> [option...]" >&2
     exit 2
 }
 
@@ -44,9 +46,11 @@ running() {
 
 serve() {
     cd "$1"
+    port=$2
+    shift 2
     # A background job's input is /dev/null, so the watcher takes a saved copy.
     exec 3<&0
-    solace serve --port "$2" </dev/null 3<&- &
+    solace serve --port "$port" "$@" </dev/null 3<&- &
     server=$!
     (
         while IFS= read -r _; do :; done
@@ -68,8 +72,9 @@ case "${1:-}" in
         running "$2"
         ;;
     serve)
-        [ "$#" -eq 3 ] || usage
-        serve "$2" "$3"
+        [ "$#" -ge 3 ] || usage
+        shift
+        serve "$@"
         ;;
     *)
         usage

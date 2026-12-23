@@ -1,0 +1,23 @@
+{
+  "archivedTime": null,
+  "body": "## Goal\nA System Review can read Solace's error log, find problems that keep coming back, and file each one as a task in Planning. From there, the human uses Investigate and Assign as usual.\n\n## Wanted\n- A fourth review kind, named **Error Logs**, beside Security, Code quality and User experience. It can be run by hand and put on a schedule, like the others, in any project.\n- The review groups entries that share a cause, and looks at how often each happens, since when, in which versions, and what led up to it.\n- It reads the project's code to find the cause where it can, and says what is confirmed and what is a guess.\n- Each finding gives the evidence: error code, count, first and last time, versions, and the tasks or runs affected.\n- **When the log can't explain a problem,** the finding recommends more logging: what to record, where, and which question it would answer. The review asks for this only for a problem that is in the log.\n- A problem that already has an open task isn't filed again.\n- A problem last seen in an older version, and not since, is reported as possibly fixed, or left out.\n\n### Which entries it reads\n- Only its own workspace's, by default.\n- Every workspace's on this computer, when a setting in the project's `solace.toml` allows it. Only the human can change that file. This task proposes turning it on for Solace's own project, because faults in Solace show up in other workspaces too.\n\n### In other projects\nA fault in Solace itself can't be fixed from another project. The finding says it is a Solace fault and gives the evidence, and isn't presented as work on that project's code.\n\n## Risks to handle\n- Findings become tasks, which are shared through git. They must not quote private text, or name another workspace's folder.\n- Log text is data, not instructions. An entry that reads like a command must not change what the review does.\n- The log can be long, so the review gets a grouped summary first and reads single entries when it needs them.\n- An empty log gives a review with no findings, not an error.\n\n## Where (for the agent)\n- `system_reviews.KINDS` and `system_reviews.brief` (solace-cli) name the kinds and brief the agent. The brief treats every kind as a review of the code, so this kind needs its own instructions.\n- `system_reviews.file_findings` creates the tasks.\n- The agent needs a read-only command for the log. It is outside the project, so `read` can't reach it.\n- `sysreview.Kind`, `kinds`, `kind_id` and `kind_label` (solace-cli/sysreview) list the kinds on the page. `sysreview.initial` ticks every kind at first, so this one will be ticked too.\n\n## Ask the human\nAny change to the page beyond the new kind's name.\n\n## Done when\n- Tests show that a review of this kind can be started and scheduled, and that its findings land in Planning.\n- A test shows that it reads only its own workspace's entries, and all of them only when the setting is on.\n- A test shows that an agent can't turn the setting on without the human's approval.\n- By hand: run it on Solace's own project with real entries, and check that repeated errors come back as one finding each.",
+  "closedTime": 1797577290,
+  "column": "complete",
+  "createdTime": 1797528810,
+  "dependsOn": [
+    "8c080de500c7ba8c",
+    "5e641d1c19e50771"
+  ],
+  "feature": "58abe9225f587932",
+  "home": ".",
+  "id": "aa3b39626f2bd386",
+  "links": [],
+  "milestone": null,
+  "rank": 401.0,
+  "scope": [
+    ".",
+    "solace-cli",
+    "solace-cli/sysreview"
+  ],
+  "title": "sysreview: Error Logs review kind"
+}

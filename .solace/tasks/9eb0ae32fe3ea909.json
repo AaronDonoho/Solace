@@ -1,0 +1,19 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nThe workspace's server was killed outright twice within about five minutes, each time seconds after a Strategy run started. The conversation was interrupted both times. Neither the log nor the code shows what killed it.\n\n## Evidence\n- 2 `server stopped` events from `board::stops.previous_end`, with the reason \"the app replaced it after it exited (signal: 9 (SIGKILL))\". No error code. Version 0.2.10 only, the current version.\n\n| Run started | Replacement server started | Open run | Server had run |\n|---|---|---|---|\n| 18:28:13Z | 18:28:19Z | `1b88782d07bb604c` | 412 s |\n| 18:33:08Z | 18:33:21Z | `76fa2c2f3610c074` | 315 s |\n\nAll times are 2026-12-18.\n- The server left no error output either time, and no crash was logged.\n- task:8c080de500c7ba8c added the recording of these reasons and was completed at 2026-12-18T01:37:38Z. These stops were seen after it was completed. It asked for the reason to be recorded, not for this cause to be fixed.\n\n## What the code confirms\n- The app didn't replace a slow server. `supervisor.why` gives this reason only when the process had already exited. An unanswered server gets a different one.\n- `lockdown::commands.kill_process_group` is the only place I found in solace-cli that sends this signal by process ID. Its callers target agents, builds and probes. Agents and probes start in their own process group, and `board::restart.stop_leftover_agent` skips the server's own process ID and runs only at startup. I found no path from there to the server.\n\n## Guesses, not confirmed\n- A person killed it by hand. The manual check in task:8c080de500c7ba8c asks for exactly that. **Ask the human first: if so, cancel this task.**\n- The system ran out of memory. About 7 GB was free when each replacement started, but that says nothing about the moment of the kill.\n- Something outside Solace, or a command an agent ran, killed it.\n\n## Wanted, if it wasn't done by hand\nMore logging, so the next case can be explained:\n- **In `kill_process_group`:** an event with the target process ID and why it was killed. Did Solace send the signal?\n- **In `board::server.serve` and `board::stops.previous_end`:** the system's count of out-of-memory kills (`oom_kill` in `/proc/vmstat` on Linux) at the start, and how much it had grown when the next server started. Did the system run out of memory?\n- **In `sidecar.hand_over`:** the server's process ID and when the app saw that it had exited. Does it match a logged kill, and how soon after the run started did it happen?\n\n## Done when\n- The human has said whether they killed it, or tests show each new field in the log after a server is killed.",
+  "closedTime": 1797620648,
+  "column": "cancelled",
+  "createdTime": 1797619075,
+  "dependsOn": [],
+  "feature": "ff5e63eb57d89470",
+  "home": "solace-cli",
+  "id": "9eb0ae32fe3ea909",
+  "links": [],
+  "milestone": null,
+  "rank": 495.0,
+  "scope": [
+    "solace-app",
+    "solace-cli"
+  ],
+  "title": "server: find what kills it during Strategy runs"
+}

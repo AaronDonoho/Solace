@@ -207,10 +207,16 @@ function fakeBrowser(search = '', replies = {}, pathname = '/') {
 // One component instance, driven as Lustre drives it.
 function mount(app) {
   const noop = () => {};
-  let model;
-  const dispatch = msg => { let effect; [model, effect] = app.update(model, msg); perform(effect, dispatch, noop, noop, noop, noop, noop, noop); };
+  let model, longest = 0;
+  const dispatch = msg => {
+    let effect;
+    const started = performance.now();
+    [model, effect] = app.update(model, msg);
+    longest = Math.max(longest, performance.now() - started);
+    perform(effect, dispatch, noop, noop, noop, noop, noop, noop);
+  };
   [model] = app.init();
-  return { dispatch, get model() { return model; } };
+  return { dispatch, get model() { return model; }, get longest() { return longest; } };
 }
 const settle = () => Bun.sleep(20);
 
@@ -323,15 +329,18 @@ test('the page registers the board and the task detail as elements', async () =>
 
 // The startup trim sends only the run fields a card reads. This replay matches
 // the shape it sends for the workspace the investigation measured.
-test('a startup-sized task replay catches up well under 50ms', () => {
+function startupFrames(dir) {
   const run = { id: 'r1', kind: 'work', state: 'ended', model: 'm', effort: '', log: '/logs/r1',
     outcome: 'finished', started: 1, ended: 2, used: {}, failed: false };
   const tasks = Array.from({ length: 878 }, (_, i) => ({
     id: 't' + i, title: 'Task ' + i, body: '', column: 'planning', rank: i, runs: [run],
     notes: [], questions: [], changes: [], stamps: {}, links: [],
   }));
-  const frames = Array.from({ length: 13 }, (_, i) =>
-    JSON.stringify({ project: '.', tasks: tasks.slice(i * 68, (i + 1) * 68) }));
+  return Array.from({ length: 13 }, (_, i) =>
+    JSON.stringify({ project: dir(i), tasks: tasks.slice(i * 68, (i + 1) * 68) }));
+}
+test('a startup-sized task replay catches up well under 50ms', () => {
+  const frames = startupFrames(() => '.');
   let model, effect;
   [model, effect] = board.init();
   [model, effect] = board.update(model, new board.ProjectsLoaded(JSON.stringify({
@@ -348,4 +357,95 @@ test('a startup-sized task replay catches up well under 50ms', () => {
   console.log(`board CaughtUp: ${total.toFixed(1)} ms over ${turns} turns, longest ${longest.toFixed(1)} ms`);
   expect(model.caught_up).toBe(true);
   expect(longest).toBeLessThan(50);
+});
+
+// The same replay as a workspace of 13 projects, each with its own lane.
+const startupProjects = JSON.stringify({ workspace: true, projects: Array.from({ length: 13 }, (_, i) =>
+  ({ dir: 'p' + i, label: 'p' + i, name: 'p' + i, base: '/p/p' + i })) });
+const replayTo = source => { for (const data of startupFrames(i => 'p' + i)) source.onmessage({ data }); };
+const laneTasks = b => Array.from(b.model.lanes).flatMap(lane => Array.from(lane.tasks));
+const headings = b => Array.from(b.model.notices).map(n => n.notice.heading);
+const runTimers = browser => {
+  let count = 0;
+  while (browser.timers.length) { browser.timers.shift()(); count++; }
+  return count;
+};
+
+test('one ready event applies the whole startup replay in short turns', () => {
+  const browser = fakeBrowser();
+  try {
+    const b = mount(board);
+    b.dispatch(new board.Connected());
+    b.dispatch(new board.ProjectsLoaded(startupProjects));
+    replayTo(browser.sources[0]);
+    browser.sources[0].listeners.ready();
+    expect(b.model.caught_up).toBe(false);
+    expect(runTimers(browser)).toBeGreaterThan(1);
+    expect(b.model.caught_up).toBe(true);
+    expect(new Set(laneTasks(b).map(t => t.id)).size).toBe(878);
+    expect(headings(b)).toEqual([]);
+    expect(b.longest).toBeLessThan(50);
+  } finally { browser.restore(); }
+});
+
+test('a project list that loads after the replay releases it in short turns', () => {
+  const browser = fakeBrowser();
+  try {
+    const b = mount(board);
+    b.dispatch(new board.Connected());
+    replayTo(browser.sources[0]);
+    browser.sources[0].listeners.ready();
+    expect(laneTasks(b)).toEqual([]);
+    b.dispatch(new board.ProjectsLoaded(startupProjects));
+    // An update of a task whose snapshot still waits is applied after it.
+    browser.sources[0].onmessage({ data: JSON.stringify({ project: 'p12', removed: 't877' }) });
+    expect(runTimers(browser)).toBeGreaterThan(1);
+    const ids = new Set(laneTasks(b).map(t => t.id));
+    expect(ids.size).toBe(877);
+    expect(ids.has('t877')).toBe(false);
+    expect(headings(b)).toEqual([]);
+    expect(b.longest).toBeLessThan(50);
+  } finally { browser.restore(); }
+});
+
+const asked = JSON.stringify({ project: 'p12', task: { id: 't877', title: 'Task 877', body: '', column: 'planning', rank: 877,
+  runs: [], questions: [{ id: 'q1', text: 'Which?', options: ['A', 'B'], answer: '' }] } });
+
+test('a question asked while the replay is applied is still toasted', () => {
+  const browser = fakeBrowser();
+  try {
+    const b = mount(board);
+    b.dispatch(new board.Connected());
+    b.dispatch(new board.ProjectsLoaded(startupProjects));
+    replayTo(browser.sources[0]);
+    browser.sources[0].listeners.ready();
+    browser.sources[0].onmessage({ data: asked });
+    runTimers(browser);
+    expect(headings(b)).toEqual(['p12: Question on Task 877']);
+    expect(laneTasks(b)).toHaveLength(878);
+    expect(Array.from(laneTasks(b).find(t => t.id === 't877').questions)).toHaveLength(1);
+  } finally { browser.restore(); }
+});
+
+test('a turn left from a closed stream does not end the next replay', () => {
+  const browser = fakeBrowser();
+  try {
+    const b = mount(board);
+    b.dispatch(new board.Connected());
+    b.dispatch(new board.ProjectsLoaded(startupProjects));
+    replayTo(browser.sources[0]);
+    browser.sources[0].listeners.ready();
+    expect(browser.timers).toHaveLength(1);
+    b.dispatch(new board.Disconnected());
+    b.dispatch(new board.Connected());
+    replayTo(browser.sources[1]);
+    expect(runTimers(browser)).toBe(1);
+    expect(b.model.caught_up).toBe(false);
+    browser.sources[1].onmessage({ data: asked });
+    browser.sources[1].listeners.ready();
+    runTimers(browser);
+    expect(b.model.caught_up).toBe(true);
+    expect(laneTasks(b)).toHaveLength(878);
+    expect(headings(b)).toEqual([]);
+  } finally { browser.restore(); }
 });

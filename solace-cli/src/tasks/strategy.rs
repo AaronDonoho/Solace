@@ -295,14 +295,15 @@ pub fn strategy_runs(top: &Path) -> Vec<Value> {
     runs_list(top, STRATEGY_RUN)
 }
 
-/// Writes a workspace run and logs it in full as a root event: no project.
+/// Writes a workspace run and logs it in full as a root event: no project. A
+/// system review logs the whole list of reviews instead.
 pub(crate) fn put_run(top: &Path, run: &Value) -> Result<(), Failure> {
     let kind = run["kind"].as_str().unwrap_or(STRATEGY_RUN);
     jsonx::replace_pretty(&run_dir(top, kind), &format!("{}.json", run["id"].as_str().unwrap_or("")), run)?;
     let event = match kind {
         crate::board::roles::DESIGN_RUN => json!({"designRun": run}),
         crate::board::roles::NOTES_RUN => return Ok(()),
-        crate::board::roles::SYSTEM_REVIEW_RUN => return Ok(()),
+        crate::board::roles::SYSTEM_REVIEW_RUN => json!({"systemReviews": crate::system_reviews::listed(top)}),
         _ => json!({"strategyRun": run}),
     };
     log(top, "", &event);
@@ -311,7 +312,7 @@ pub(crate) fn put_run(top: &Path, run: &Value) -> Result<(), Failure> {
 
 /// One workspace run as its file holds it, strategy or design, if there is one.
 pub(crate) fn strategy_run(top: &Path, rid: &str) -> Option<Value> {
-    RUN_KINDS.iter().find_map(|kind| run_record(top, kind, rid))
+    read_run(top, rid, "run").ok()
 }
 
 /// Changes strategy run `rid` with `f`, read and written as one operation.
@@ -322,30 +323,11 @@ pub(crate) fn update_run<R: Send + 'static>(
 ) -> Result<R, Failure> {
     let (root, rid) = (top.to_path_buf(), rid.to_string());
     op(top, move || {
-        let Some(mut run) = strategy_run(&root, &rid) else {
-            return board::err("E7023", format!("unknown run {rid}: {}", unknown_run_reason(&root, &rid)));
-        };
+        let mut run = read_run(&root, &rid, "run")?;
         let out = f(&mut run)?;
         put_run(&root, &run)?;
         Ok(out)
     })
-}
-
-/// Ends the workspace runs a previous server left going: their agents are gone.
-pub fn end_strategy_runs(top: &Path) -> Result<(), Failure> {
-    for kind in RUN_KINDS {
-        for run in run_records(top, kind).into_iter().filter(|r| r["state"] != "ended") {
-            let rid = run["id"].as_str().unwrap_or("").to_string();
-            update_run(top, &rid.clone(), move |r| {
-                if r["state"] != "ended" {
-                    note(r, "solace", Some(&rid), "the Solace server restarted while an agent was working");
-                    end_strategy(r, "stopped");
-                }
-                Ok(())
-            })?;
-        }
-    }
-    Ok(())
 }
 
 /// Ends strategy run `run` with `outcome`: its notes become one transcript
@@ -389,10 +371,10 @@ fn change_run(
         return start_run(top, req, system, family, status);
     }
     let rid = parts.first().copied().unwrap_or("");
-    let Some(mut run) = run_record(top, family.kind, rid) else {
-        *status = 404;
-        return board::err("E7023", format!("unknown {} run {rid}", family.kind));
-    };
+    let mut run = known_run(family.kind, rid, find_run_record(top, family.kind, rid)).map_err(|(code, e)| {
+        *status = code;
+        e
+    })?;
     let origin = run_origin(top, &run);
     let open = run["state"] != "ended";
     match (method, &parts[1..]) {
@@ -406,6 +388,8 @@ fn change_run(
             }
             let designs = message_notes(top, req, family, status)?;
             message_note(&mut run, rid, text, designs);
+            crate::board::run_log::message_received(None, Some(rid), "message");
+            crate::board::run_usage::message_sent(top, family.kind, &run["notes"], Some(rid));
         }
         // An approved proposal is applied in this same operation (D-93), and every
         // answer to one is noted on the run.
@@ -447,6 +431,15 @@ fn change_run(
                 }
             }
             q["answer"] = json!(answer);
+            let facts = crate::error_log::run_facts(None, &json!({"id": rid, "kind": family.kind}));
+            crate::decisions::log_not_applied(
+                "tasks::strategy.change_run",
+                facts,
+                q["proposal"]["kind"].as_str().unwrap_or(family.kind),
+                &answer,
+            );
+            crate::board::run_log::message_received(None, Some(rid), "answer");
+            crate::board::run_usage::answered(top, q, chosen);
             if !q["proposal"].is_null() {
                 let what = q["text"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string();
                 note(&mut run, "solace", Some(rid), &format!("Proposal: {what}\n\nAnswer: {answer}"));
@@ -503,13 +496,11 @@ fn start_run(top: &Path, req: &Value, system: System, family: Family, status: &m
         return board::err("E7003", format!("{} run {} on this context is open", family.kind, open["id"].as_str().unwrap_or("")));
     }
     let designs = message_notes(top, req, family, status)?;
-    let id = unique_id();
-    let log = run_dir(top, family.kind).join(format!("{id}.jsonl"));
-    let mut run = json!({"id": id, "kind": family.kind, "model": m["id"],
-        "effort": m["effort"], "state": "running", "started": now(),
-        "log": log, "context": context, "notes": [], "questions": []});
+    let mut run = new_run(top, family, &m, context);
+    let id = run["id"].as_str().unwrap_or("").to_string();
     message_note(&mut run, &id, text, designs);
     put_run(top, &run)?;
+    crate::board::run_usage::message_sent(top, family.kind, &run["notes"], Some(&id));
     Ok(run)
 }
 
@@ -632,13 +623,13 @@ pub(crate) fn proposal(top: &Path, rid: &str, kind: &str, id: Option<&str>, text
             }
             _ => format!("Record decision \"{}\"\n\n{}", entry.title, entry.body),
         };
-        return Ok(json!({
-            "id": unique_id(),
-            "text": what,
-            "options": ["Approve", "Reject"],
-            "proposal": {"kind": "decision", "fields": {"title": entry.title, "body": entry.body}, "edit": entry.edit, "base": base},
-            "answer": null,
-        }));
+        let mut p = json!({"kind": "decision", "fields": {"title": entry.title, "body": entry.body}, "edit": entry.edit, "base": base});
+        if let (Some(n), Some(current)) = (entry.edit, &base) {
+            let (title, body) = crate::decisions::wording(current);
+            p["id"] = json!(format!("D-{n}"));
+            p["before"] = json!({"title": title, "body": body});
+        }
+        return Ok(json!({"id": unique_id(), "text": what, "options": ["Approve", "Reject"], "proposal": p, "answer": null}));
     }
     let id = id.map(bare_id);
     let fields = if kind == "vision" { json!({"text": text}) } else { proposal_fields(kind, id.is_some(), text)? };
@@ -775,8 +766,12 @@ pub fn plan_active(top: &Path) -> Result<(), Failure> {
     let root = top.to_path_buf();
     op(top, move || {
         for mut t in all_tasks(&root)? {
-            if plan(&root, &mut t) {
-                write(&root, &t)?;
+            // One task that can't be saved must not keep the server from starting.
+            if plan(&root, &mut t)
+                && let Err(e) = write(&root, &t)
+            {
+                let message = format!("planning task {}", t["id"].as_str().unwrap_or(""));
+                crate::error_log::error("tasks::strategy.plan_active", &message, Some(&e.0));
             }
         }
         Ok(())
@@ -986,13 +981,15 @@ fn run_dir(top: &Path, kind: &str) -> PathBuf {
     }
 }
 
-/// One workspace run of `kind`, if there is one.
-fn run_record(top: &Path, kind: &str, rid: &str) -> Option<Value> {
+/// One workspace run of `kind`, or `None` when it has no record. The error of
+/// a record that can't be read says so.
+fn run_record(top: &Path, kind: &str, rid: &str) -> Result<Option<Value>, Failure> {
     if !crate::board::task_model::valid_id(rid) {
-        return None;
+        return Ok(None);
     }
     let path = run_dir(top, kind).join(format!("{rid}.json"));
-    Some(super::store::stored(kind, jsonx::read_opt(&path)?, &path))
+    let run = jsonx::read_existing(&path).map_err(|e| Failure(format!("its record {} can't be read: {}", path.display(), e.0), e.1))?;
+    Ok(run.map(|run| super::store::stored(kind, run, &path)))
 }
 
 /// Every workspace run file of `kind`, in no order; an unreadable one is skipped.
@@ -1008,7 +1005,8 @@ fn run_records(top: &Path, kind: &str) -> Vec<Value> {
 }
 
 /// Every workspace run of `kind`, oldest first, without its notes: the list a
-/// `GET` returns and a new connection's replay sends.
+/// `GET` returns and a new connection's replay sends. `startedNanos` orders the
+/// runs of one second; a run recorded without it comes before those with it.
 pub(crate) fn runs_list(top: &Path, kind: &str) -> Vec<Value> {
     let mut out = run_records(top, kind);
     for r in out.iter_mut().filter_map(Value::as_object_mut) {
@@ -1017,7 +1015,7 @@ pub(crate) fn runs_list(top: &Path, kind: &str) -> Vec<Value> {
             r.remove("questions");
         }
     }
-    out.sort_by(|a, b| a["started"].as_u64().cmp(&b["started"].as_u64()).then_with(|| a["id"].as_str().cmp(&b["id"].as_str())));
+    out.sort_by_cached_key(|r| (r["started"].as_u64(), r["startedNanos"].as_u64(), r["id"].as_str().map(String::from)));
     out
 }
 
@@ -1034,16 +1032,16 @@ fn family_model(config: &Value, req: &Value, family: Family) -> Result<Value, Fa
 
 /// A workspace run route (D-240): `family` picks the store and the run kind.
 fn family_runs_api(top: &Path, method: &str, parts: &[&str], body: Value, system: System, family: Family) -> Result<Value, (u16, Failure)> {
-    match (method, parts) {
-        ("GET", []) => return Ok(json!(runs_list(top, family.kind))),
-        ("GET", [rid]) => {
-            let Some(mut run) = run_record(top, family.kind, rid) else {
-                return board::err("E7023", format!("unknown {} run {rid}", family.kind)).map_err(|e| (404, e));
-            };
+    if (method, parts) == ("GET", &[]) {
+        return Ok(json!(runs_list(top, family.kind)));
+    }
+    if let Some(rid) = parts.first() {
+        // The task server's thread can't wait for a record to be readable, so the wait is here.
+        let mut run = known_run(family.kind, rid, jsonx::retry_read(|| find_run_record(top, family.kind, rid)))?;
+        if method == "GET" && parts.len() == 1 {
             run["transcript"] = json!(transcript(Path::new(run["log"].as_str().unwrap_or(""))));
             return Ok(run);
         }
-        _ => {}
     }
     let (root, method) = (top.to_path_buf(), method.to_string());
     let parts: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
@@ -1079,11 +1077,13 @@ pub(crate) fn design_proposal(top: &Path, rid: &str, id: Option<&str>, text: &st
     let Some(run) = strategy_run(top, rid) else {
         return board::err("E7023", format!("unknown design run {rid}"));
     };
+    let current_agent = || crate::board::runs::refuse_replaced_agent(&read_run_with_retry(top, rid, "design run")?);
     match id {
         Some(id) => {
             let (mut design, read) = design_to_change(top, &run, id)?;
             let given = apply_design_change(&mut design, &operations)?;
             let saved = crate::design::save_guarded(top, &design, crate::design::Source::DesignRun(rid), || {
+                current_agent()?;
                 if newest_design_version(top, id)? != read {
                     return board::err("E7026", format!("the design changed since you read it; read design {id} again and propose again"));
                 }
@@ -1099,7 +1099,7 @@ pub(crate) fn design_proposal(top: &Path, rid: &str, id: Option<&str>, text: &st
             let id = unique_id();
             let mut design = new_design(&request, id.clone())?;
             let given = apply_design_change(&mut design, &operations)?;
-            let saved = crate::design::save(top, &design, crate::design::Source::DesignRun(rid))?;
+            let saved = crate::design::save_guarded(top, &design, crate::design::Source::DesignRun(rid), current_agent)?;
             let reply = match saved {
                 Some(number) => format!("Saved version {number}: created design:{id}"),
                 None => format!("Saved: created design:{id}"),
@@ -1194,14 +1194,8 @@ pub(crate) fn record_design_read(top: &Path, rid: &str, id: &str, read: &Value) 
     if run["design_reads"].get(id) == Some(read) {
         return Ok(());
     }
-    let id = id.to_string();
-    let read = read.clone();
-    update_run(top, rid, move |run| {
-        let mut reads = run.get("design_reads").and_then(Value::as_object).cloned().unwrap_or_default();
-        reads.insert(id, read);
-        run["design_reads"] = Value::Object(reads);
-        Ok(())
-    })
+    let session = crate::board::runs::agent_session();
+    crate::tasks::deliver(top, json!({"kind": "design_read", "run": rid, "design": id, "version": read, "session": session}))
 }
 
 /// `/decisions`: the board's decision log, newest first.
@@ -1347,16 +1341,9 @@ pub(crate) fn proposal_fields(kind: &str, edit: bool, text: &str) -> Result<Valu
 
 pub(crate) const SYSTEM_REVIEW_FAMILY: Family = Family { kind: crate::board::roles::SYSTEM_REVIEW_RUN, role: Some("reviewer") };
 
-/// Records a new workspace run of `family` on `context`, on its role's model,
-/// its first note `message`; its agent is launched apart.
+/// Records a new workspace run; its agent is launched apart.
 pub(crate) fn start_workspace_run(top: &Path, family: Family, context: Value, message: &str) -> Result<Value, Failure> {
-    let m = family_model(&system()?, &json!({}), family)?;
-    let id = unique_id();
-    let log = run_dir(top, family.kind).join(format!("{id}.jsonl"));
-    let mut run = json!({"id": id, "kind": family.kind, "model": m["id"],
-        "effort": m["effort"], "state": "running", "started": now(),
-        "log": log, "context": context, "notes": [], "questions": []});
-    note(&mut run, "solace", Some(&id), message);
+    let run = workspace_run(top, family, context, message)?;
     put_run(top, &run)?;
     Ok(run)
 }
@@ -1365,14 +1352,145 @@ pub(crate) fn start_workspace_run(top: &Path, family: Family, context: Value, me
 const RUN_KINDS: [&str; 4] =
     [STRATEGY_RUN, crate::board::roles::NOTES_RUN, crate::board::roles::DESIGN_RUN, crate::board::roles::SYSTEM_REVIEW_RUN];
 
-/// Why workspace run `rid` reads as unknown: it has no record, or its record
-/// can't be read.
-pub(crate) fn unknown_run_reason(top: &Path, rid: &str) -> String {
-    let record = crate::board::task_model::valid_id(rid)
-        .then(|| RUN_KINDS.iter().map(|kind| run_dir(top, kind).join(format!("{rid}.json"))).find(|p| p.exists()))
-        .flatten();
-    match record {
-        Some(p) => format!("its record {} can't be read", p.display()),
-        None => "it has no record".to_string(),
+/// Workspace run `rid` as its file holds it. `E7023` calls it an unknown `what`
+/// and says why: it has no record, or its record can't be read.
+pub(crate) fn read_run(top: &Path, rid: &str, what: &str) -> Result<Value, Failure> {
+    for kind in RUN_KINDS {
+        if let Some(run) = run_record(top, kind, rid).map_err(|e| Failure(unknown_run(what, rid, &e.0).0, e.1))? {
+            return Ok(run);
+        }
     }
+    Err(unknown_run(what, rid, NO_RECORD))
+}
+
+/// `read_run`, read again for a short time while it fails.
+pub(crate) fn read_run_with_retry(top: &Path, rid: &str, what: &str) -> Result<Value, Failure> {
+    if !crate::board::task_model::valid_id(rid) {
+        return read_run(top, rid, what);
+    }
+    jsonx::retry_read(|| read_run(top, rid, what))
+}
+
+/// Takes over the workspace runs a previous server left going: strategy and
+/// design conversations stay open and are returned, any other run ends. `why`
+/// is why the previous server stopped, when known.
+pub(crate) fn recover_runs(top: &Path, why: Option<&str>) -> Result<Vec<Value>, Failure> {
+    let mut open = vec![];
+    for kind in RUN_KINDS {
+        for run in run_records(top, kind).into_iter().filter(|r| r["state"] != "ended") {
+            let rid = run["id"].as_str().unwrap_or("").to_string();
+            let log = run_dir(top, kind).join(format!("{rid}.jsonl"));
+            let why = why.map(String::from);
+            let root = top.to_path_buf();
+            open.extend(update_run(top, &rid.clone(), move |r| {
+                if r["state"] == "ended" {
+                    return Ok(None);
+                }
+                if matches!(kind, STRATEGY_RUN | crate::board::roles::DESIGN_RUN) {
+                    // A migration may have moved the folder since the run started.
+                    r["log"] = json!(log);
+                    if r["state"] == "running" {
+                        crate::board::run_usage::interrupted(r);
+                    }
+                    keep_open(r, &rid, why.as_deref());
+                    return Ok(Some(r.clone()));
+                }
+                let text = crate::board::stops::restart_note("the Solace server restarted while an agent was working", why.as_deref());
+                end_unfinished(r, "stopped", &text);
+                crate::board::run_usage::ended_by_restart(&root, std::slice::from_ref(r), 0);
+                Ok(None)
+            })?);
+        }
+    }
+    Ok(open)
+}
+
+/// Keeps conversation `run` open after a server restart. Its new session
+/// refuses the agent it had. What that agent was working on is tried once more.
+/// `why` is why the server stopped, when known.
+fn keep_open(run: &mut Value, rid: &str, why: Option<&str>) {
+    run["session"] = json!(unique_id());
+    let restarted = |text: &str| crate::board::stops::restart_note(text, why);
+    let text = if run["state"] != "running" {
+        format!("{}.", restarted("The Solace server restarted"))
+    } else if run["restart_retried"] == true {
+        run["state"] = json!("waiting");
+        format!("{}, so Solace stopped retrying.", restarted("The Solace server restarted again while the agent was working"))
+    } else {
+        // A run stopped before its first agent was briefed is retried for its first message.
+        if run["notes_seen"].is_null() {
+            let brief = crate::board::delivery::brief_mark(run);
+            crate::board::delivery::record(run, &brief, false);
+        }
+        run["restart_retried"] = json!(true);
+        format!("{}. Solace is trying again with a fresh agent.", restarted("The Solace server restarted while the agent was working"))
+    };
+    note(run, "solace", Some(rid), &text);
+}
+
+/// Whether message `m` is from the agent `run` has now, or from the server for it.
+pub(crate) fn from_current_agent(run: &Value, m: &Value) -> bool {
+    run["session"].is_null() || run["session"] == m["session"]
+}
+
+/// The workspace runs still open, by id and kind.
+pub(crate) fn open_runs(top: &Path) -> Vec<Value> {
+    let open = |kind: &'static str| {
+        run_records(top, kind).into_iter().filter(|r| r["state"] != "ended").map(move |r| json!({"run": r["id"], "kind": kind}))
+    };
+    RUN_KINDS.into_iter().flat_map(open).collect()
+}
+
+const NO_RECORD: &str = "it has no record";
+
+/// The refusal of `what` `rid`, which `reason` says is unknown.
+fn unknown_run(what: &str, rid: &str, reason: &str) -> Failure {
+    Failure(format!("E7023 unknown {what} {rid}: {reason}"), 1)
+}
+
+/// The run `rid` of `kind` that `read` found, or the reply that says why it is
+/// unknown: `404` without a record, `500` for one that can't be read.
+fn known_run(kind: &str, rid: &str, read: Result<Option<Value>, Failure>) -> Result<Value, (u16, Failure)> {
+    let unknown = |reason: &str| unknown_run(&format!("{kind} run"), rid, reason);
+    match read {
+        Ok(Some(run)) => Ok(run),
+        Ok(None) => Err((404, unknown(NO_RECORD))),
+        Err(e) => Err((500, unknown(&e.0))),
+    }
+}
+
+/// `run_record`, looked for again before a run is said to have no record.
+fn find_run_record(top: &Path, kind: &str, rid: &str) -> Result<Option<Value>, Failure> {
+    if !crate::board::task_model::valid_id(rid) {
+        return Ok(None);
+    }
+    jsonx::look_again(|| run_record(top, kind, rid))
+}
+
+/// Ends workspace run `run`, which didn't finish, with `outcome`: `why` is its
+/// last note, and its `reason` apart from the transcript.
+pub(crate) fn end_unfinished(run: &mut Value, outcome: &str, why: &str) {
+    let rid = run["id"].as_str().unwrap_or("").to_string();
+    note(run, "solace", Some(&rid), why);
+    run["reason"] = json!(why);
+    end_strategy(run, outcome);
+}
+
+/// A new workspace run of `family` on `context`, on its role's model, its
+/// first note `message`; not recorded yet.
+pub(crate) fn workspace_run(top: &Path, family: Family, context: Value, message: &str) -> Result<Value, Failure> {
+    let m = family_model(&system()?, &json!({}), family)?;
+    let mut run = new_run(top, family, &m, context);
+    let id = run["id"].as_str().unwrap_or("").to_string();
+    note(&mut run, "solace", Some(&id), message);
+    Ok(run)
+}
+
+/// A new workspace run of `family` on `context`, on model `m`, with no notes yet.
+fn new_run(top: &Path, family: Family, m: &Value, context: Value) -> Value {
+    let id = unique_id();
+    let log = run_dir(top, family.kind).join(format!("{id}.jsonl"));
+    json!({"id": id, "kind": family.kind, "model": m["id"],
+        "effort": m["effort"], "state": "running", "started": now(), "startedNanos": crate::now_nanos(),
+        "log": log, "context": context, "notes": [], "questions": []})
 }

@@ -17,8 +17,12 @@ There is no bundle step here; the shell's bundle includes this project.
 ```sh
 gleam test --target javascript
 bun test test/migration.test.mjs test/migration_states.test.mjs   # command: migration-tests
-python3 test/browser.py                                           # command: migration-browser (needs a browser)
+python3 test/browser.py                                           # command: migration-browser
 ```
+
+`migration-browser` needs Playwright and its Chromium, set up once with
+`pip install playwright`, then `playwright install chromium`. It loads the built
+page, so build first.
 
 ## Projects
 

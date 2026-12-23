@@ -71,6 +71,14 @@ pub type Model {
     notices: List(Toast),
     caught_up: Bool,
     replay: List(String),
+    /// The held messages being applied over several turns, oldest first.
+    due: List(String),
+    /// What came while `due` was being applied, newest first: it is news,
+    /// and waits its turn after them.
+    arrived: List(String),
+    /// The number of the latest turn, so one left from a closed stream is
+    /// ignored.
+    turn: Int,
     collapsed: List(String),
     /// Whether the detail band is collapsed to its one-line bar.
     detail_collapsed: Bool,
@@ -116,6 +124,8 @@ pub type Msg {
   WorkflowLoaded(String, String)
   Live(String)
   CaughtUp
+  /// Turn number `n` of applying the held messages.
+  NextTurn(Int)
   Select(String, String)
   /// A finished card's Archive button: its task leaves the board (D-95).
   Archive(String, String)
@@ -184,6 +194,9 @@ pub fn init(_flags: Nil) -> #(Model, Effect(Msg)) {
       notices: [],
       caught_up: False,
       replay: [],
+      due: [],
+      arrived: [],
+      turn: 0,
       collapsed: string.split(load(collapsed_key), "\n")
         |> list.filter(fn(d) { d != "" }),
       detail_collapsed: load(detail_key) == "1",
@@ -280,18 +293,23 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
                 Error(_) -> l
               }
             })
+          let model =
+            Model(
+              ..model,
+              lanes: lanes,
+              workspace: workspace,
+              listed: True,
+              error: "",
+            )
+          let #(model, turns) = case model.caught_up || model.due != [] {
+            True -> settle(model)
+            False -> #(model, effect.none())
+          }
           #(
-            settle(
-              Model(
-                ..model,
-                lanes: lanes,
-                workspace: workspace,
-                listed: True,
-                error: "",
-              ),
-            ),
-            effect.batch(
-              list.flat_map(lanes, fn(l) {
+            model,
+            effect.batch([
+              turns,
+              ..list.flat_map(lanes, fn(l) {
                 // A lane with no store has no workflow to load, and its empty
                 // base would ask the root's.
                 case no_store(l) {
@@ -300,8 +318,8 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
                     get(model, l.base <> "/workflow", WorkflowLoaded(l.dir, _)),
                   ]
                 }
-              }),
-            ),
+              })
+            ]),
           )
         }
         Error(_) -> #(Model(..model, error: error(text)), effect.none())
@@ -316,6 +334,10 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
         )
         Error(_) -> #(Model(..model, error: error(text)), effect.none())
       }
+    Live(text) if model.due != [] -> #(
+      Model(..model, arrived: [text, ..model.arrived]),
+      effect.none(),
+    )
     // What a new connection missed is replayed: only its end result shows,
     // and it raises no notices.
     Live(text) if !model.caught_up -> #(
@@ -341,10 +363,9 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
         False -> #(Model(..model, replay: [text, ..model.replay]), fx)
       }
     }
-    CaughtUp -> #(
-      resync(settle(Model(..model, caught_up: True))),
-      effect.none(),
-    )
+    CaughtUp -> settle(Model(..model, caught_up: False))
+    NextTurn(n) if n == model.turn -> apply_due(model)
+    NextTurn(_) -> #(model, effect.none())
     Select(dir, id) -> #(
       expanded(
         Model(..model, selected_card: Some(#(dir, id)), live: [], copy: #(
@@ -562,7 +583,12 @@ fn live(model: Model, text: String, notify: Bool) -> Model {
     False ->
       case features_event(model, text) {
         Ok(model) -> model
-        Error(_) -> task_event(model, text, notify)
+        Error(_) ->
+          case unread_message_event(text) {
+            Ok(file) if notify -> unread_message(model, file)
+            Ok(_) -> model
+            Error(_) -> task_event(model, text, notify)
+          }
       }
   }
 }
@@ -1103,7 +1129,8 @@ button:disabled{color:var(--soft)}a:focus-visible,summary:focus-visible{outline:
 /// the project list. Runs on connection and when `base` changes; the fresh
 /// stream replays what it missed.
 fn start(model: Model) -> #(Model, Effect(Msg)) {
-  let model = Model(..stop(model), caught_up: False, replay: [])
+  let model =
+    Model(..stop(model), caught_up: False, replay: [], due: [], arrived: [])
   #(
     model,
     effect.batch([
@@ -1137,13 +1164,13 @@ fn start(model: Model) -> #(Model, Effect(Msg)) {
   )
 }
 
-/// Closes the event stream.
+/// Closes the event stream; a turn still waiting is dropped.
 fn stop(model: Model) -> Model {
   case model.source {
     Some(source) -> solace_task.close_events(source)
     None -> Nil
   }
-  Model(..model, source: None)
+  Model(..model, source: None, turn: model.turn + 1)
 }
 
 @external(javascript, "./api.mjs", "no_root")
@@ -1193,32 +1220,31 @@ fn event_dir(model: Model, text: String) -> String {
 }
 
 /// Whether a live message can be applied now: its lane is loaded, or it is
-/// the list of projects or about the root's features, which name no lane,
+/// the list of projects, about the root's features or about a message Solace
+/// couldn't read, which name no lane,
 /// about the tasks in no project, which `live` ignores and so are never
 /// held, or a role model change, which every picker follows.
 fn knows(model: Model, text: String) -> Bool {
-  no_project(text)
+  result.is_ok(lane_of(model, event_dir(model, text)))
+  || no_project(text)
   || solace_task.role_models_event(text)
   || projects_event(text)
-  || result.is_ok(lane_of(model, event_dir(model, text)))
   || result.is_ok(features_event(model, text))
+  || result.is_ok(unread_message_event(text))
 }
 
-/// Applies the held messages whose lane is loaded; the others wait for the
-/// project list to name it (a snapshot can arrive before it).
-fn settle(model: Model) -> Model {
-  case model.caught_up {
-    False -> model
-    True -> {
-      let #(known, unknown) =
-        list.partition(list.reverse(model.replay), fn(t) { knows(model, t) })
-      list.fold(
-        known,
-        Model(..model, replay: list.reverse(unknown)),
-        fn(m, text) { hand(live(m, text, False), text) },
-      )
-    }
-  }
+/// Starts applying the held messages whose lane is loaded; the others wait
+/// for the project list to name it (a snapshot can arrive before it).
+fn settle(model: Model) -> #(Model, Effect(Msg)) {
+  let #(known, unknown) =
+    list.partition(list.reverse(model.replay), fn(t) { knows(model, t) })
+  apply_due(
+    Model(
+      ..model,
+      replay: list.reverse(unknown),
+      due: list.append(model.due, known),
+    ),
+  )
 }
 
 const notice_styles =
@@ -2228,3 +2254,88 @@ fn contracts_link(lane: Lane) -> Element(Msg) {
       ])
   }
 }
+
+/// The file of an agent's message Solace couldn't read, from the live event
+/// that says so.
+fn unread_message_event(text: String) -> Result(String, Nil) {
+  json.parse(text, decode.at(["unreadMessage"], decode.string))
+  |> result.replace_error(Nil)
+}
+
+/// The notice for an agent's message Solace couldn't read. It names no task,
+/// since only the message said which one it was for.
+fn unread_message(model: Model, file: String) -> Model {
+  Model(
+    ..model,
+    notices: list.append(model.notices, [
+      Toast(
+        notice: solace_task.Notice(
+          "An agent's message couldn't be read",
+          "It was set aside in .solace/tasks/inbox/failed/" <> file <> ".",
+          "",
+          "",
+          "notes",
+        ),
+        attention: False,
+      ),
+    ]),
+  )
+}
+
+/// How much message text one turn applies: about one project's snapshot, so
+/// the page can answer a click between turns.
+const turn_bytes = 20_000
+
+/// Splits `due` into the messages one turn applies, at least one, and the
+/// rest; `room` is the text it may still take.
+fn take_turn(
+  due: List(String),
+  taken: List(String),
+  room: Int,
+) -> #(List(String), List(String)) {
+  case due {
+    [] -> #(list.reverse(taken), [])
+    [text, ..rest] -> {
+      let left = room - string.byte_size(text)
+      case left >= 0 || taken == [] {
+        True -> take_turn(rest, [text, ..taken], left)
+        False -> #(list.reverse(taken), due)
+      }
+    }
+  }
+}
+
+/// Applies one turn's share of the due messages and schedules the next turn,
+/// or finishes when none is left.
+fn apply_due(model: Model) -> #(Model, Effect(Msg)) {
+  let #(now, later) = take_turn(model.due, [], turn_bytes)
+  let turn = model.turn + 1
+  let model =
+    list.fold(now, Model(..model, due: later, turn: turn), fn(m, text) {
+      hand(live(m, text, False), text)
+    })
+  case later {
+    [] -> settled(model)
+    _ -> #(
+      model,
+      effect.from(fn(send) { after(0, fn() { send(NextTurn(turn)) }) }),
+    )
+  }
+}
+
+/// Every due message is applied: the stream is caught up, and what arrived
+/// meanwhile is applied as live.
+fn settled(model: Model) -> #(Model, Effect(Msg)) {
+  let arrived = list.reverse(model.arrived)
+  let model = Model(..model, arrived: [])
+  #(
+    case model.caught_up {
+      True -> model
+      False -> resync(Model(..model, caught_up: True))
+    },
+    effect.from(fn(send) { list.each(arrived, fn(text) { send(Live(text)) }) }),
+  )
+}
+
+@external(javascript, "./api.mjs", "after")
+fn after(ms: Int, callback: fn() -> Nil) -> Nil

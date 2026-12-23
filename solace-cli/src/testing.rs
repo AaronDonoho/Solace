@@ -162,3 +162,83 @@ pub(crate) fn nif_project() -> Project {
         ("test/app_test.gleam", "import app\n\npub fn main() {\n  assert app.hello() == 1\n}\n"),
     ])
 }
+
+/// Runs `during` while `damage` has broken the file at `path`, which is put
+/// back as it was a moment later.
+pub(crate) fn while_broken<T>(path: &std::path::Path, damage: impl FnOnce(&std::path::Path), during: impl FnOnce() -> T) -> T {
+    let saved = std::fs::read(path).unwrap();
+    damage(path);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            std::fs::write(path, &saved).unwrap();
+        });
+        during()
+    })
+}
+
+/// Leaves the file at `path` holding JSON that stops partway.
+pub(crate) fn cut_short(path: &std::path::Path) {
+    std::fs::write(path, "{").unwrap();
+}
+
+/// Runs `body` in a scratch folder with environment `vars`, where `{dir}` is
+/// that folder and `None` unsets one. Tests share a process, so test `name`
+/// runs again in a process of its own, whose input is a closed pipe, and only
+/// that one runs `body`.
+pub(crate) fn with_environment(name: &str, vars: &[(&str, Option<&str>)], body: impl FnOnce(&Path)) {
+    const FOLDER: &str = "SOLACE_TEST_FOLDER";
+    if let Some(dir) = env::var_os(FOLDER) {
+        return body(Path::new(&dir));
+    }
+    let dir = Scratch::new();
+    let mut alone = std::process::Command::new(env::current_exe().unwrap());
+    alone.args([name, "--exact"]).env(FOLDER, &dir.0).stdin(std::process::Stdio::piped());
+    for (var, value) in vars {
+        match value {
+            Some(v) => alone.env(var, v.replace("{dir}", &dir.to_string_lossy())),
+            None => alone.env_remove(var),
+        };
+    }
+    let out = alone.output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+}
+
+/// Records system review run `rid` as open, with no agent.
+pub(crate) fn open_review(top: &Path, rid: &str) {
+    let run = json!({"id": rid, "kind": "system_review", "state": "running", "started": crate::now(),
+        "context": {"kind": "project", "kinds": ["security"], "version": null}, "notes": [], "questions": []});
+    crate::tasks::strategy::put_run(top, &run).unwrap();
+}
+
+/// Ends system review run `rid` as its agent's failure does, saying `why`.
+pub(crate) fn fail_review(top: &Path, rid: &str, why: &str) {
+    crate::board::runs::Watch::Strategy(top).fail(rid, why, crate::board::run_log::RunFailure::Solace).unwrap();
+}
+
+/// Leaves task `id` of the root `top` with a local file that stops partway, and
+/// gives back that file's path.
+pub(crate) fn damage_local_file(top: &std::path::Path, id: &str) -> std::path::PathBuf {
+    use crate::board::task_model::{local_path, store_dir};
+    let local = local_path(&store_dir(top).join(format!("{id}.json")));
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    cut_short(&local);
+    local
+}
+
+/// The first message in the root's inbox, waited for at most 10 s: a test
+/// that waits for one that never comes fails, it doesn't hang the run.
+pub(crate) fn next_message(top: &Path) -> PathBuf {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(f) = fs::read_dir(crate::tasks::server::inbox(top))
+            .ok()
+            .and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "json")))
+        {
+            return f;
+        }
+        assert!(std::time::Instant::now() < end, "no message reached the inbox");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}

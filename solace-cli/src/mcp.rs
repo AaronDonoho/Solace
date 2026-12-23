@@ -41,6 +41,12 @@ pub(crate) fn tool_schema() -> Value {
                 "Review the whole project for this run's review kinds; this run changes no code. ",
                 "Read code with `view`, `inspect`, `refs`, `find`, `grep`, `files` and `read` ",
                 "(`--project <folder>` for a project below the root). ",
+                "An Error Logs review also reads Solace's error log with `review log [<groups>]` and ",
+                "`review log show <group> [<numbers>]`, the open tasks with `review tasks [<numbers>]` and ",
+                "`review tasks show <numbers>`, and the completed and canceled ones with `review tasks closed [<numbers>]` and ",
+                "`review tasks closed show <numbers>`. ",
+                "A Usage review also reads how Solace is used with `review usage [<numbers>]`, and the same task lists; ",
+                "with too little to judge it finishes with `review findings --too-little-use`. ",
                 "Finish with `review findings`, the findings as a JSON list in `text`: one object per finding ",
                 "with `kind`, `title`, `body` and an optional `scope`, or `[]` for none."
             ),
@@ -297,7 +303,7 @@ pub(crate) fn mcp(budget: usize) {
     let stdin = std::io::stdin();
     if let Some(line) = serve(stdin.lock(), std::io::stdout(), budget) {
         crate::board::runs::record_server_end(&line);
-        let _ = writeln!(std::io::stderr(), "{line}");
+        crate::error_log::error("mcp.mcp", &line, None);
     }
 }
 
@@ -664,6 +670,73 @@ mod tests {
         assert!(text.contains("Moved a b.md to c d.md"), "{text}");
         assert!(text.contains("Removed c d.md"), "{text}");
     }
+
+    /// Input with no data yet is waited for, and a line it cuts anywhere, even
+    /// inside a character, is answered once and whole.
+    #[test]
+    fn input_with_no_data_yet_is_waited_for() {
+        let no_data = || Err(std::io::ErrorKind::WouldBlock.into());
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":\"é\",\"method\":\"initialize\",\"params\":{}}\n".as_bytes();
+        let inside_character = line.iter().position(|b| *b == 0xc3).unwrap() + 1;
+        for cut in [0, 10, inside_character, line.len() - 1, line.len()] {
+            let (start, rest) = line.split_at(cut);
+            let mut arrivals = std::collections::VecDeque::from([no_data(), no_data(), no_data()]);
+            if !start.is_empty() {
+                arrivals.push_front(Ok(start.to_vec()));
+            }
+            if !rest.is_empty() {
+                arrivals.push_back(Ok(rest.to_vec()));
+            }
+            let mut output = Vec::new();
+            assert_eq!(serve(std::io::BufReader::new(arriving(arrivals)), &mut output, 10_000), None, "cut at {cut}");
+            let replies: Vec<Value> = output.lines().map(|reply| serde_json::from_str(&reply.unwrap()).unwrap()).collect();
+            assert_eq!(replies.len(), 1, "cut at {cut}: {replies:?}");
+            assert_eq!(replies[0]["id"], "é", "cut at {cut}");
+            assert!(replies[0]["result"].is_object(), "cut at {cut}: {replies:?}");
+        }
+    }
+
+    /// A read that fails for any reason but missing data ends the server, even
+    /// inside a line.
+    #[test]
+    fn a_failed_read_ends_the_server_with_its_reason() {
+        let arrivals = [Ok(b"{\"id\"".to_vec()), Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "pipe lost"))];
+        let mut output = Vec::new();
+        let end = serve(std::io::BufReader::new(arriving(arrivals.into())), &mut output, 10_000);
+        assert_eq!(end, Some("solace mcp: stdin read failed: pipe lost".to_string()));
+        assert!(output.is_empty());
+    }
+
+    /// Waiting for input asks for it a few times, not continuously.
+    #[test]
+    fn waiting_for_input_pauses_between_reads() {
+        struct EmptyUntil(std::time::Instant, usize);
+        impl std::io::Read for EmptyUntil {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                if std::time::Instant::now() < self.0 { Err(std::io::ErrorKind::WouldBlock.into()) } else { Ok(0) }
+            }
+        }
+        let closes = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        let mut input = std::io::BufReader::new(EmptyUntil(closes, 0));
+        assert_eq!(serve(&mut input, Vec::new(), 10_000), None);
+        let reads = input.get_ref().1;
+        assert!((2..=25).contains(&reads), "{reads} reads");
+    }
+
+    /// Input that arrives one read at a time, then closes.
+    fn arriving(arrivals: std::collections::VecDeque<std::io::Result<Vec<u8>>>) -> impl std::io::Read {
+        struct Arrivals(std::collections::VecDeque<std::io::Result<Vec<u8>>>);
+        impl std::io::Read for Arrivals {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(arrival) = self.0.pop_front() else { return Ok(0) };
+                let bytes = arrival?;
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+        }
+        Arrivals(arrivals)
+    }
 }
 
 /// Whether the command lines hold a patch, which belongs in `text`.
@@ -739,15 +812,16 @@ fn dispatch(msg: &Value, budget: usize, single_reads: &mut usize, run_reads: &mu
 
 /// Serves MCP messages until stdin closes; any other ending gives the line to
 /// log, naming the call whose reply could not be delivered.
-fn serve(input: impl BufRead, mut output: impl Write, budget: usize) -> Option<String> {
+fn serve(mut input: impl BufRead, mut output: impl Write, budget: usize) -> Option<String> {
     let mut single_reads = 0;
     // A harness takes its tool list once at startup. Answer the handshake
     // before touching the store: `tools/call` is the first thing that needs
     // the run's reads.
     let mut run_reads: Option<Option<reads::Run>> = None;
-    for line in input.lines() {
-        let line = match line {
-            Ok(line) => line,
+    loop {
+        let line = match next_line(&mut input) {
+            Ok(Some(line)) => line,
+            Ok(None) => return None,
             Err(e) => return Some(server_end(&format!("stdin read failed: {e}"), None)),
         };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
@@ -764,7 +838,6 @@ fn serve(input: impl BufRead, mut output: impl Write, budget: usize) -> Option<S
             }
         }
     }
-    None
 }
 
 /// The command lines of a `tools/call`, flattened to one line for the run log.
@@ -914,4 +987,22 @@ fn options_arg(args: &Value, repairs: &mut Vec<String>) -> Result<Vec<String>, S
 
 fn strings(items: &[Value]) -> Option<Vec<String>> {
     items.iter().map(|item| item.as_str().map(String::from)).collect()
+}
+
+/// How long to wait before asking again for input that has no data yet.
+const INPUT_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The next line of `input` without its line break, or `None` once it closes.
+/// Another process holding the same pipe can make reads fail instead of
+/// waiting, so that failure is waited out. The line stays bytes until it is
+/// whole: `read_line` drops a character that has only partly arrived.
+fn next_line(input: &mut impl BufRead) -> std::io::Result<Option<String>> {
+    let mut line = Vec::new();
+    while let Err(e) = input.read_until(b'\n', &mut line) {
+        if e.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(e);
+        }
+        std::thread::sleep(INPUT_PAUSE);
+    }
+    line.as_slice().lines().next().transpose()
 }

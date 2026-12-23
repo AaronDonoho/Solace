@@ -140,3 +140,22 @@ fn temp_beside(path: &Path) -> std::path::PathBuf {
     tmp.push(format!(".{}.{}.tmp", std::process::id(), TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     tmp.into()
 }
+
+/// The kind of file system `path` is on, such as `ext4` or `9p`; `None` where
+/// the system doesn't list its mounts as Linux does.
+pub(crate) fn file_system(path: &Path) -> Option<String> {
+    let path = fs::canonicalize(path).ok()?;
+    file_system_in(&fs::read_to_string("/proc/self/mountinfo").ok()?, &path)
+}
+
+/// The file system of the deepest mount in `mounts` that holds `path`; of two at
+/// one place, the later covers the earlier.
+fn file_system_in(mounts: &str, path: &Path) -> Option<String> {
+    let holding = mounts.lines().filter_map(|line| {
+        let (mount, source) = line.split_once(" - ")?;
+        // The kernel writes these characters of a path as octal codes.
+        let at = mount.split(' ').nth(4)?.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\");
+        path.starts_with(&at).then_some((at.len(), source.split(' ').next()?))
+    });
+    holding.max_by_key(|(depth, _)| *depth).map(|(_, kind)| kind.to_string())
+}

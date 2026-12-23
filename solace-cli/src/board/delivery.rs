@@ -1,8 +1,7 @@
 //! Handing human notes to a run's agent exactly once: the run keeps the notes
 //! and answers it has delivered, so a wait never depends on the agent's last note.
 
-use crate::board::task;
-use crate::board::task_model::run_at;
+use crate::board::task_model::task_and_run;
 use crate::failure::Failure;
 use crate::scope;
 use crate::tasks;
@@ -11,9 +10,6 @@ use std::path::Path;
 #[cfg(test)]
 #[path = "delivery_tests.rs"]
 mod tests;
-
-
-
 fn seen(run: &Value, field: &str) -> std::collections::HashSet<String> {
     match &run[field] {
         Value::Array(keys) => keys.iter().filter_map(Value::as_str).map(str::to_string).collect(),
@@ -57,21 +53,24 @@ fn take_pending(run: &Value, notes: &[Value], rid: Option<&str>) -> Option<Pendi
 /// Hands over every human note and answered proposal the run has not seen, once,
 /// and wakes a waiting run. Every open proposal's answer is handed over.
 pub(crate) fn claim_strategy_reply(top: &Path, rid: &str) -> Result<Option<String>, Failure> {
-    let Some(run) = tasks::strategy_run(top, rid) else { return crate::board::err("E7023", format!("unknown run {rid}")) };
+    let run = tasks::strategy::read_run_with_retry(top, rid, "run")?;
     if run["state"] == "ended" {
         return Ok(None);
     }
     let notes = run["notes"].as_array().cloned().unwrap_or_default();
     let Some(pending) = take_pending(&run, &notes, None) else { return Ok(None) };
     let claim = crate::unique_id();
+    // The server waits for whichever agent comes next; an agent claims only for itself.
+    let session = crate::board::runs::agent_session().map_or_else(|| run["session"].clone(), Value::from);
     let m = serde_json::json!({
         "kind": "delivery", "target": "strategy", "run": rid, "wake": true, "claim": claim,
+        "session": session,
         "notes": pending_note_keys(&pending), "answers": pending_answer_keys(&pending),
     });
     if !send_delivery(top, m)? {
         return crate::board::err("E7003", "the board server stopped while waiting");
     }
-    let Some(run) = tasks::strategy_run(top, rid) else { return Ok(None) };
+    let run = tasks::strategy::read_run_with_retry(top, rid, "run")?;
     let owned = pending_owned(&pending, &run, &claim);
     Ok((!pending_is_empty(&owned)).then(|| pending_text(&owned)))
 }
@@ -79,11 +78,10 @@ pub(crate) fn claim_strategy_reply(top: &Path, rid: &str) -> Result<Option<Strin
 /// A discussion's copy of `claim_strategy_reply`: a paused task holds its notes.
 pub(crate) fn claim_task_reply(root: &Path, tid: &str, rid: &str) -> Result<Option<String>, Failure> {
     let top = scope::top(root);
-    let t = task(root, tid)?;
+    let (t, i) = task_and_run(root, tid, rid)?;
     if !t["paused_from"].is_null() {
         return Ok(None);
     }
-    let i = run_at(&t, rid)?;
     if t["runs"][i]["state"] == "ended" {
         return Ok(None);
     }
@@ -97,28 +95,21 @@ pub(crate) fn claim_task_reply(root: &Path, tid: &str, rid: &str) -> Result<Opti
     if !send_delivery(&top, m)? {
         return crate::board::err("E7003", "the board server stopped while waiting");
     }
-    let t = task(root, tid)?;
-    let i = run_at(&t, rid)?;
+    let (t, i) = task_and_run(root, tid, rid)?;
     let owned = pending_owned(&pending, &t["runs"][i], &claim);
     Ok((!pending_is_empty(&owned)).then(|| pending_text(&owned)))
 }
 
-/// Marks the notes and answers in a fresh strategy prompt as delivered.
-pub(crate) fn mark_strategy_brief(top: &Path, run: &Value) -> Result<(), Failure> {
+/// Marks the notes and answers in a fresh strategy prompt as delivered, and
+/// gives the run to the agent about to start with `session`.
+pub(crate) fn mark_strategy_brief(top: &Path, run: &Value, session: &str) -> Result<(), Failure> {
     let Some(rid) = run["id"].as_str() else { return Ok(()) };
-    let notes = run["notes"].as_array().cloned().unwrap_or_default();
-    let answers: Vec<String> = run["questions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|q| !q["answer"].is_null())
-        .filter_map(|q| q["id"].as_str().map(str::to_string))
-        .collect();
-    let keys: Vec<String> = notes.iter().filter(|n| n["author"] == "human").map(crate::board::briefs::note_fingerprint).collect();
-    let m = serde_json::json!({
-        "kind": "delivery", "target": "strategy", "run": rid, "wake": false, "claim": crate::unique_id(),
-        "notes": keys, "answers": answers,
-    });
+    let mut m = brief_mark(run);
+    m["kind"] = "delivery".into();
+    m["target"] = "strategy".into();
+    m["run"] = rid.into();
+    m["session"] = run["session"].clone();
+    m["next_session"] = session.into();
     send_delivery(top, m)?;
     Ok(())
 }
@@ -148,11 +139,18 @@ pub(crate) const WAIT_AGAIN: &str =
 /// Leaves a delivery message for the task server and waits for it. A message
 /// no server took is withdrawn, so it can't be delivered without its agent.
 fn send_delivery(top: &Path, m: Value) -> Result<bool, Failure> {
+    let run = crate::error_log::run_facts(m["task"].as_str(), &serde_json::json!({"id": m["run"]}));
     let sent = tasks::send(top, m)?;
     if tasks::applied(top, &sent) {
         return Ok(true);
     }
     let _ = std::fs::remove_file(&sent);
+    crate::error_log::report(crate::error_log::Entry {
+        function: "board::delivery.send_delivery",
+        message: "a message was not delivered: the task server stopped".into(),
+        run: Some(run),
+        ..Default::default()
+    });
     Ok(false)
 }
 
@@ -174,12 +172,16 @@ fn claims(run: &Value, field: &str) -> serde_json::Map<String, Value> {
     }
 }
 
-fn record_keys(run: &mut Value, field: &str, keys: &[Value], claim: &str) {
+/// Records `keys` as handed over by `claim`; whether any had not been before.
+fn record_keys(run: &mut Value, field: &str, keys: &[Value], claim: &str) -> bool {
     let mut claimed = claims(run, field);
+    let before = claimed.len();
     for key in keys.iter().filter_map(Value::as_str) {
         claimed.entry(key.to_string()).or_insert_with(|| serde_json::json!(claim));
     }
+    let added = claimed.len() > before;
     run[field] = Value::Object(claimed);
+    added
 }
 
 struct Pending {
@@ -222,7 +224,8 @@ fn pending_text(pending: &Pending) -> String {
 
 /// Records a delivered handover on `run`: the notes and answers this claim
 /// took, and whether it wakes the run. A paused run takes a brief mark but
-/// holds a waiting claim.
+/// holds a waiting claim. A message handed over for the first time may be
+/// retried after a server restart, whatever happened to the ones before it.
 pub(crate) fn record(run: &mut Value, m: &Value, paused: bool) {
     if run["state"] == "ended" {
         return;
@@ -232,8 +235,14 @@ pub(crate) fn record(run: &mut Value, m: &Value, paused: bool) {
         return;
     }
     let claim = m["claim"].as_str().unwrap_or("");
-    record_keys(run, "notes_seen", m["notes"].as_array().map(Vec::as_slice).unwrap_or(&[]), claim);
-    record_keys(run, "answers_seen", m["answers"].as_array().map(Vec::as_slice).unwrap_or(&[]), claim);
+    let notes = record_keys(run, "notes_seen", m["notes"].as_array().map(Vec::as_slice).unwrap_or(&[]), claim);
+    let answers = record_keys(run, "answers_seen", m["answers"].as_array().map(Vec::as_slice).unwrap_or(&[]), claim);
+    if (notes || answers) && run["restart_retried"] == true {
+        run["restart_retried"] = serde_json::json!(false);
+    }
+    if m["next_session"].is_string() {
+        run["session"] = m["next_session"].clone();
+    }
     if wake && !paused {
         run["state"] = serde_json::json!("running");
     }
@@ -288,4 +297,18 @@ pub(crate) fn mark_reply_delivered(root: &Path, tid: &str, rid: &str, run: &Valu
     });
     send_delivery(&scope::top(root), m)?;
     Ok(())
+}
+
+/// The handover of every human note and answer `run` holds, as a fresh prompt gives them.
+pub(crate) fn brief_mark(run: &Value) -> Value {
+    let notes = run["notes"].as_array().cloned().unwrap_or_default();
+    let answers: Vec<String> = run["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|q| !q["answer"].is_null())
+        .filter_map(|q| q["id"].as_str().map(str::to_string))
+        .collect();
+    let keys: Vec<String> = notes.iter().filter(|n| n["author"] == "human").map(crate::board::briefs::note_fingerprint).collect();
+    serde_json::json!({"wake": false, "claim": crate::unique_id(), "notes": keys, "answers": answers})
 }

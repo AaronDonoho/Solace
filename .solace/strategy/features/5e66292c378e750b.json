@@ -1,0 +1,10 @@
+{
+  "body": "Show how close the human is to their plan limits, on every page, so reaching one is not a surprise.\n\n**What the human sees**\n- At the right end of the top menu, one small bar per signed-in agent program (Claude Code, Codex), showing the percentage used of its 5-hour limit.\n- When a program's 7-day limit reaches 80%, a second bar for it appears below that program's 5-hour bar. A used-up 7-day limit can stop agents for days, even when the 5-hour limit is nearly unused.\n- Every agent program follows the same rules.\n- Hovering over it shows each limit the program reports (such as 5-hour and 7-day), its percentage used and when it resets.\n- Colors follow the human's status line script: green below 50%, yellow from 50%, red from 80%. The reset time shows from 50%.\n- An agent program that is not signed in is not shown at all.\n- A signed-in program that gives no 5-hour percentage says \"not reported\"; Solace never guesses one.\n\n**How it extends**\nEach agent program supplies its usage through its own reader, in one common format. Adding another program means adding a reader, with no change to the menu.\n\n**Left out**\nContext left, tokens per task or per day, usage beside the model choice, a usage history page, and models on custom or local endpoints, which have no plan limit to report.",
+  "colorSlot": 42,
+  "id": "5e66292c378e750b",
+  "milestone": null,
+  "rank": 25.0,
+  "startTime": 1797620184,
+  "state": "active",
+  "title": "Plan usage in the menu"
+}

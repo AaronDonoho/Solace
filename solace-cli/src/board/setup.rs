@@ -269,15 +269,16 @@ pub fn system() -> Result<Value, Failure> {
 }
 
 pub(crate) fn parse_system(text: &str) -> Result<Value, Failure> {
-    let v: toml::Value = text.parse().map_err(|e| Failure(format!("E6020 system settings: {e}"), 1))?;
+    use crate::failure::fault;
+    let v: toml::Value =
+        text.parse().map_err(|e| fault(format!("E6020 system settings: {e}"), "the system settings are not valid TOML"))?;
     let mut v = serde_json::to_value(v).map_err(|e| Failure(e.to_string(), 1))?;
     let invalid = || {
-        Failure(
+        fault(
             "E6020 invalid system settings: expected positive task_timeout, a [languages] table of true/false gleam and rust, \
              and [[models]] with id, label, agent and model or run argv; an endpoint needs kind \"openai\" (agent codex) \
-             or \"anthropic\" (agent claude) and base_url"
-                .into(),
-            1,
+             or \"anthropic\" (agent claude) and base_url",
+            "the system settings hold an invalid value",
         )
     };
     // Built-in presets first; configured models with the same id replace them.

@@ -1730,3 +1730,71 @@ Part of feature:21d501a74aec4f44; follows D-254 and D-261.
 
 Why: a shared record agents can't forge shows when each review was done and what it found, and a later build check can rely on it.
 
+## D-266 Solace keeps one error log per computer
+(human, board task "log: one error log per computer", 2026-12-17)
+Changed by (human, strategy run on the Strategy page, 2026-12-21)
+Changed by (human, board task "usage: record use and token counts", 2026-12-22)
+Part of feature:58abe9225f587932.
+
+1. There is one log per computer. It is kept with Solace's own settings (beside the system settings file) and outside every project, so git never holds it. Every entry names its workspace. Solace never sends it anywhere.
+2. Every error Solace prints goes through one function, which prints it and logs it. A check fails when new code prints an error any other way.
+3. The log holds what happens in Solace itself, not errors from the software being built.
+4. Solace never adds the text of messages, prompts, project code or keys to it. Known keys are removed from error text, and the home folder is written as `~`.
+5. Its size is limited. Errors and key events have separate space, so events never push errors out.
+6. Logging never blocks or fails the work being logged.
+7. An Error Logs review reads only its own workspace's entries, unless a human-owned setting in that project lets it read them all.
+8. The logging is built in-house, with no logging library.
+9. Solace also records how it is used on that computer, such as pages opened, actions pressed, and runs that failed or were repeated. Points 1, 4, 5 and 6 apply to this record too, except that it never names a workspace: each workspace has a random label that holds nothing of its name or path. The record also never holds file paths, or the names of projects, tasks or people.
+10. A person can share their use only as a usage summary. Solace shows them the whole summary, and they copy and send it themselves; Solace never sends it. The summary holds counts and patterns. It never holds message text, code, file paths, or the names of projects, tasks or people.
+
+Why: Solace's own errors and crashes were printed and then lost, so the causes of repeated failures couldn't be found. A single local log that holds no private content gives the Error Logs review something to read without putting any project's code or keys at risk. Seeing what people use and where they get stuck shows what to improve, and a summary each person reads and sends themselves keeps their private work under their control. A random label per workspace lets runs be compared within one project, whose size affects its tokens, without the record naming it.
+
+## D-267 Claude Code runs use the human's own sign-in store
+(human, board task "agents: Claude Code sign-in expires after a token refresh", 2026-12-22)
+Each persistent Claude Code run keeps its own settings, plugins and hooks, but is told to keep its sign-in in the human's own Claude Code folder, through `CLAUDE_SECURESTORAGE_CONFIG_DIR`. Claude Code does all the reading, renewing and writing of the sign-in. Solace never copies a sign-in back over the human's file, so D-23 stands. When Solace finds a private sign-in copy in a run's folder, it logs that and whether the copy was newer, never its contents.
+
+Why: a renewal in a run's own folder left the new token there and a dead one in the human's file, so later runs failed until the human signed in again. The accepted trade-off is relying on a Claude Code setting that Anthropic hasn't documented; the log entry shows if it stops working.
+
+## D-268 Duplicate of D-267
+(human, board task "agents: Claude Code sign-in expires after a token refresh", 2026-12-22)
+Changed by (human, strategy run on the Strategy page, 2026-12-22)
+D-267 holds this rule. This record adds nothing to it.
+
+Why: the same decision was recorded twice, and a later change to one copy would have left the other stating the old rule.
+
+## D-269 A task whose local file is damaged stays on the board and refuses saves
+(human, board task "tasks: a failed read can erase a task's notes", 2026-12-22)
+1. A task's local file holds its notes, questions and runs. When the file is missing, the task reads as having none.
+2. When the file exists but can't be read, or doesn't hold a valid task part, the task's card stays in its column with its title. Opening the task shows an error with the reason, not an empty conversation.
+3. Every save to that task is refused with the reason, and both of its files stay as they were. A change that must save it along with other tasks, such as deleting its feature, is refused whole.
+4. Its feature still counts it by its column, so an unfinished damaged task keeps the feature open.
+5. Other tasks load and save as usual, and the server still starts.
+
+Why: a damaged file read as empty let the next save erase the conversation. Hiding the card would make the task look deleted and could let its feature complete while the task is unfinished. The trade-off is that a change to every task in a feature waits until the file is readable again.
+
+## D-270 The Usage review is offered only in Solace's own project
+(human, board task "sysreview: Usage review kind", 2026-12-22)
+Follows D-265 and D-266.
+
+1. The System Review kind Usage is offered, by hand and in schedules, only in a project whose top folder's `solace.toml` has a human-owned setting that turns it on. Solace's own project has it. In any other project the page doesn't show the kind, and a request for it is refused.
+2. It reads the use recorded in every workspace on that computer, without naming any.
+3. When it finishes with no findings because too little is recorded, its entry in `SYSTEMREVIEWS.md` says so in a fixed sentence with counts and a date, filled in by Solace. The agent's own words never go in that file.
+
+Why: its findings are about Solace itself, so elsewhere they would become tasks nobody there can act on. "Findings: none" alone would read as if all were well.
+
+## D-271 The menu's plan usage shows bars only, with the numbers on hover
+(human, board task "usage: 5-hour bar, 7-day from 80%", 2026-12-22)
+At the right end of the menu, each signed-in agent program is its name and a bar for its 5-hour limit. A second bar below it, for its 7-day limit, shows only while that limit is at 80% or more. The menu shows no percentage, reset time or limit name; hover or keyboard focus lists every limit with its name, percentage and reset time. When the 5-hour percentage is unknown, "not reported" takes the place of its bar. This replaces the text of feature:5e66292c378e750b that says the reset time shows from 50%, and the earlier choice to label the 7-day bar.
+
+Why: the numbers made the menu crowded, and it shifted as reset times came and went. The trade-off is that nothing in the menu says the lower bar is the 7-day limit; hovering or the guide does.
+
+## D-272 Every release gets a shared what's-new summary, made automatically
+(human, board task "decisions: record system reviews and summaries", 2026-12-22)
+Part of feature:cc8b45a04bb07bfe; follows D-261 point 4 and changes feature:3637869b15413bc5 for these summaries only.
+
+1. When a release is made, Solace writes a short summary and fuller details from the notes of the tasks the release includes. No approval step is needed.
+2. The summary and details are shared with the project. The task notes they are written from stay private (D-261 point 4).
+3. This is an exception to "notes are never drafted on their own" in feature:3637869b15413bc5, and it covers only these summaries. The release notes a human asks for and approves stay as they are.
+
+Why: teammates get briefed quickly on what changed since their last release, without anyone's private task conversations being shared.
+

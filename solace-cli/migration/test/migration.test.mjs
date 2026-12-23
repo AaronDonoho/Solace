@@ -1,4 +1,8 @@
 import { test, expect } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as board from '../build/dev/javascript/migration/migration.mjs';
 import { perform } from '../build/dev/javascript/lustre/lustre/effect.mjs';
 import { to_string } from '../build/dev/javascript/lustre/lustre/element.mjs';
@@ -13,6 +17,19 @@ const report = { checked_at: "2026-10-04T18:00:00Z", current: false, checks: [
   { name: 'Builds and tests', status: 'not checked', summary: 'No check commands', items: [{ text: 'No commands to check your app', status: 'not checked' }] },
   { name: 'Paths', status: 'out of date', summary: 'Copy changed', items: [{ text: 'Script', status: 'not checked', detail: 'Review manually' }] },
 ] };
+
+test('the browser check fails and says what to install when Chromium is missing', () => {
+  const browsers = mkdtempSync(join(tmpdir(), 'migration-no-browser-'));
+  try {
+    const { status, stdout, stderr } = spawnSync('python3', [join(import.meta.dir, 'browser.py')],
+      { encoding: 'utf8', env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: browsers } });
+    expect(status).toBe(1);
+    expect(stderr).toContain('`playwright install chromium`');
+    expect(stdout).not.toContain('passed');
+  } finally {
+    rmSync(browsers, { recursive: true, force: true });
+  }
+});
 
 test('migration states, report, confirmations and recovery use the root HTTP API', async () => {
   const saved = Object.fromEntries(['fetch', 'setTimeout', 'clearTimeout', 'EventSource', 'confirm', 'location'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));

@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nFull test runs of solace-cli fail at random on tests that pass alone, so a run can't be trusted to show whether a change broke something. Seen on 2026-12-22 during the task \"log: tell a computer restart from a server crash\".\n\n## Evidence\n- `board::server::tests.a_failed_request_is_logged_once_however_often_it_repeats` failed in 3 of 3 `test --all` runs, and passes alone.\n  - Cause: repeats are counted in `error_log.SEEN`, one table for the whole process, limited to 64 entries (`error_log.COUNTED`). `error_log::tests.events_never_push_errors_out` and `error_log::tests.many_writers_at_once_leave_whole_entries_within_the_limit` write thousands of entries at the same time and push this test's entry out, so it is logged again.\n  - Confirmed: with those two tests skipped, all 2,382 others passed.\n- `system_reviews::tests.a_retry_after_a_failed_log_write_logs_too_little_use_once` failed in 1 of 3 `test --all` runs: the review log file was missing after the retry. Cause not known.\n- `test_a_review_whose_agent_quits_is_listed_as_failed_with_why` in `tests/board_acceptance.py` failed in 1 of 2 complete `rust-acceptance` runs: another review was listed where it expected its own. Guess: reviews started in the same second have no fixed order. If so, the review list a person sees can also be out of order.\n\n## Done when\n- Tests that log don't affect each other's repeat counts, and the limit of 64 still holds for a running server.\n- The cause of the other two failures is found and fixed, in the product if the fault is there.\n- Repeated `test --all` and `rust-acceptance` runs pass, with no test removed or its expected value weakened.",
+  "closedTime": 1797983280,
+  "column": "complete",
+  "createdTime": 1797980347,
+  "dependsOn": [],
+  "feature": "ff5e63eb57d89470",
+  "home": "solace-cli",
+  "id": "a28e32e68c3c11de",
+  "links": [],
+  "milestone": null,
+  "rank": 510.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "tests: stop three tests failing at random in full runs"
+}

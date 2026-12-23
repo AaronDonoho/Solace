@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "Give the server one common format for an agent program's plan usage, with Claude Code as the first program that fills it.\n\n**What it does**\n- Each signed-in agent program has a list of limits. Each limit has a name (such as 5-hour or 7-day), the percentage used if known, and the reset time if known.\n- Claude Code's usage comes from the `rate_limit_event` lines in the logs of the runs Solace already starts. No extra model call is made to get it.\n- The latest reading is kept per computer, not per project, and outlasts a server restart.\n- A percentage the program doesn't give is reported as unknown, never estimated. A reading whose reset time has passed is also unknown.\n- A program that is not signed in is left out. Runs on custom or local endpoints don't change the reading.\n- The pages can ask the server for this list.\n\n**Where it fits**\n`board::agents.Kind` already has one entry per agent program, so the usage reader belongs there. `board::runs.transcript` currently ignores `rate_limit_event`.\n\n**Uncertain**\nReports conflict on whether Claude Code includes the percentage in background runs: some show `unifiedWindows.five_hour.utilization`, others only a status and reset time. Check the event in a real run log and handle both. If the percentage is missing, say so in a note to the human, since the meter would then show \"not reported\".\n\n**Done when**\nTests cover an event with percentages, one without, a passed reset time, a signed-out program, a custom endpoint and a restart.",
+  "closedTime": 1797589600,
+  "column": "complete",
+  "createdTime": 1797578978,
+  "dependsOn": [],
+  "feature": "5e66292c378e750b",
+  "home": "solace-cli",
+  "id": "b83f6a48da59c3d2",
+  "links": [],
+  "milestone": null,
+  "rank": 491.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "usage: read Claude Code plan limits"
+}

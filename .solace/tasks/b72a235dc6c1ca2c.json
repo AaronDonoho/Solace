@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nA task is saved in two files: a shared one, and a local one holding its notes, questions and runs. If the local file exists but can't be read for a moment, Solace loads the task as if it had no notes, questions or runs. If a change to the task is saved at that moment, the empty version replaces the local file and the conversation is lost.\n\nFound by reading the code while investigating task:7478965729680a66. It hasn't been seen happening.\n\n## Wanted\n- A local file that is missing still reads as an empty conversation, as now.\n- A local file that exists but can't be read, or isn't valid JSON, is never treated as empty by a save. The save is refused with the reason, and both files stay as they were.\n- One damaged task never hides the other tasks on the board.\n\n## Where (for the agent)\n- `board::task_model.read_parts` reads the local file with `jsonx.read_opt`, which gives `None` for missing, unreadable and invalid alike. `with_local_defaults` then fills in empty lists.\n- `tasks::store.update` and `tasks::server.apply` read the task this way and write the result back through `tasks::store.write_task`.\n- `tasks::store.split_legacy` also uses `read_parts` before writing.\n\n## Done when\n- A test damages a task's local file, then changes the task's title. The change is refused with the reason and the local file's bytes are unchanged. It fails on the old code.\n- A test shows a task with no local file still loads and can be edited.\n- A test shows the other tasks are still listed beside a damaged one.",
+  "closedTime": 1797932851,
+  "column": "complete",
+  "createdTime": 1797530158,
+  "dependsOn": [],
+  "feature": "58abe9225f587932",
+  "home": "solace-cli",
+  "id": "b72a235dc6c1ca2c",
+  "links": [],
+  "milestone": null,
+  "rank": 488.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "tasks: a failed read can erase a task's notes"
+}

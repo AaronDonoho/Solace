@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nThe log says a server \"ended unexpectedly\", but not whether the server crashed or the computer (or WSL) was simply shut down. The two need very different responses.\n\n## Evidence\n2 `server stopped` events from `board::stops.previous_end`, no error code:\n\n| Reported at the next start | Version reporting it | Workspace | Last entry of the server that ended |\n|---|---|---|---|\n| 2026-12-21T05:13:03Z | 0.2.11 | another one | 2026-12-19T11:21:50Z |\n| 2026-12-22T07:21:20Z | 0.2.12, the current version | this one | 2026-12-21T09:37:02Z |\n\n- In this workspace, Strategy run `a9baa2b740507ee8` was open. It was kept open and was waiting for the human.\n- No crash was logged for either server, and the app passed on no reason.\n- task:8c080de500c7ba8c added these reasons and was completed at 2026-12-18T01:37:38Z. Both events came after it was completed.\n- This is not the case in task:9eb0ae32fe3ea909 (canceled), where the app saw the server being killed.\n\n## What the code confirms\n- `previous_end` gives this reason when the last start has no logged stop and the app handed over nothing about that server.\n- `error_log.entry_json` and `error_log.log_start` record nothing that identifies the computer's start, and nothing says when the server was last alive.\n\n## Guess, not confirmed\nThe long gaps suggest that the computer or WSL was shut down with the app open.\n\n## Wanted: more logging\n- **In the `server started` entry:** an identifier of the system's current start, such as `/proc/sys/kernel/random/boot_id` on Linux. If it differs at the next start, the system was restarted in between.\n- **While the server runs:** the time it was last alive, kept in one small file that is overwritten, not as log entries. It would show when the server ended, and so for how long it ran.\n- **In `board::stops.previous_end`:** use both. The reason says that the computer or WSL restarted while the server was running, or that the server ended while the system kept running. Where the system's start can't be read, the reason stays as it is now.\n\nA changed identifier doesn't prove that the server didn't crash before the restart, so the wording must not claim that.\n\n## Done when\n- Tests cover a changed identifier, the same identifier, and none available, each with its own reason.\n- A test shows that an unexpected end gives the last time the server was alive.\n- A server that logged its own stop, or whose end the app explained, is reported as before.",
+  "closedTime": 1797987132,
+  "column": "cancelled",
+  "createdTime": 1797924737,
+  "dependsOn": [],
+  "feature": "ff5e63eb57d89470",
+  "home": "solace-cli",
+  "id": "86776d455664e437",
+  "links": [],
+  "milestone": null,
+  "rank": 499.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "log: tell a computer shutdown from a server crash"
+}

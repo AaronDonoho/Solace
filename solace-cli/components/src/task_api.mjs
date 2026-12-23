@@ -215,6 +215,9 @@ export function close_events(source) {
 export function after(ms, callback) {
   setTimeout(callback, ms);
 }
+export function after_update(callback) {
+  queueMicrotask(callback);
+}
 export function clock(seconds) {
   return seconds ? new Date(seconds * 1000).toLocaleString() : '';
 }

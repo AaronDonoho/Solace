@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\n`the page registers the board and the task detail as elements` (`test/api.test.mjs`, `solace-cli/board`) failed in 1 of 6 runs on 0.2.13: `solace-md-editor` was missing from the registered elements.\n\nLikely cause, not confirmed: the test waits a fixed 20 ms (`settle`), while the markdown editor loads separately (`define_editor` in `solace-cli/components/src/task_api.mjs`) and can take longer, most likely on a first run.\n\n## Wanted\nConfirm the cause, then make the test wait for the element itself, with a time limit, instead of a fixed pause.\n\n## Done when\n- This test passes ten times in a row in `run js_tests`.\n- It still fails when `solace-md-editor` is never registered.",
+  "closedTime": null,
+  "column": "planning",
+  "createdTime": 1798001483,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-cli/board",
+  "id": "a649096fa4ca8436",
+  "links": [],
+  "milestone": null,
+  "rank": 184.0,
+  "scope": [
+    "solace-cli/board"
+  ],
+  "title": "Board test for registered page elements fails at random"
+}

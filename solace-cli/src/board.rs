@@ -13,6 +13,16 @@ pub(super) mod roles;
 pub(crate) mod unfinished;
 pub(crate) mod delivery;
 mod builds;
+mod restart;
+pub(crate) mod stops;
+pub(crate) mod run_log;
+mod page_errors;
+mod plan_usage;
+mod codex;
+mod claude_sign_in;
+mod tokens;
+pub(crate) mod run_usage;
+mod task_usage;
 
 use serde_json::Value;
 use std::env;
@@ -52,7 +62,7 @@ pub(super) use crate::board::task_model::open;
 #[cfg(test)] pub(super) use crate::board::task_model::store_dir;
 #[cfg(test)] pub(crate) use crate::board::setup::parse_system;
 pub(super) use crate::board::runs::context;
-pub(crate) use strategy::{design_command, design_guard};
+pub(crate) use strategy::{design_command, design_guard, from_flag, in_parts, parse_number_list};
 pub(super) fn err<T>(code: &str, message: impl std::fmt::Display) -> Result<T, Failure> {
     lockdown::error(code, "task", message)
 }

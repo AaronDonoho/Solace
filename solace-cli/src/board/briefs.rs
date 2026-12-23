@@ -244,7 +244,7 @@ fn session_reply(t: &Value, here: &Path) -> Option<String> {
     match Store::at(here).and_then(|s| s.brief_task_session(task.trim_end(), Some(tid), "")) {
         Ok(reply) => Some(reply),
         Err(e) => {
-            eprintln!("session start for the brief of task {tid}: {}", e.0);
+            crate::error_log::error("board::briefs.session_reply", &format!("session start for the brief of task {tid}"), Some(&e.0));
             None
         }
     }
@@ -609,6 +609,7 @@ fn peek_task(root: &Path, tid: &str, subject: &str, rest: &[&str], budget: usize
         return err("E7001", format!("task {id} is not one this run may read. It may read:\n{}", lines.join("\n")));
     }
     let Some(o) = all.iter().find(|o| o["id"] == id) else { return err("E7023", format!("unknown task {id}")) };
+    crate::board::task_model::refuse_damaged(o)?;
     let (notes, spec, from) = peek_flags(rest)?;
     let feature = o["feature"].as_str().and_then(|fid| {
         tasks::record(&top, "features", fid).map(|f| {

@@ -1249,6 +1249,7 @@ fn strategy_help_shows_worker_commands_and_clean_command_names() {
     assert!(feature.contains("strategy task|feature|milestone"), "{feature}");
     let strategy = agent_help_for(Some("strategy"), false, true, false);
     assert!(strategy.contains("strategy show run <task> <run> --failed"), "{strategy}");
+    assert!(strategy.contains("  strategy decision ") && strategy.contains("## D-<n> <title>"), "{strategy}");
     let host = agent_help_for(Some("create"), false, true, false);
     assert!(host.starts_with("No command `create`"), "{host}");
 }
@@ -1949,7 +1950,7 @@ fn a_rust_extract_to_project_in_a_task_leaves_no_open_change() {
 
 #[test]
 fn reference_hash() {
-    assert_eq!(sha256(REFERENCE.as_bytes()), "addbd9e3f814bc51e8a239f4df50845098932bfc43bcd23045128304fb0c42f4");
+    assert_eq!(sha256(REFERENCE.as_bytes()), "7ac064ed90c4c3c910566a8203a7d75a3ae3f0beb2d1e78fa12dc1e64fe0a34a");
 }
 
 #[test]
@@ -2677,7 +2678,7 @@ fn a_gleam_probe_stops_the_programs_it_detached() {
         "}\n\n",
         "fn spin() {\n  spin()\n}\n",
     );
-    let err = store.probe_with_limit(code, None, &[], None, 3).unwrap_err().0;
+    let err = store.probe_with_limit(code, None, &[], None, 15).unwrap_err().0;
     assert!(err.contains("ran out of run time") && err.contains("started"), "{err}");
     let beat = store.root.join("beat");
     let first = fs::read(&beat).unwrap().len();

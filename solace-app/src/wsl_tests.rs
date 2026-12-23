@@ -106,7 +106,7 @@ fn setup_states_have_the_names_the_start_screen_uses() {
 
 #[test]
 fn wsl_commands_name_the_distro() {
-    let cmd = serve(Path::new("/home/solace/My App"), 3030);
+    let cmd = serve(Path::new("/home/solace/My App"), 3030, &[]);
     assert_eq!(cmd.get_program(), "wsl.exe");
     assert_eq!(
         args(&cmd),
@@ -119,6 +119,12 @@ fn wsl_commands_name_the_distro() {
             "/home/solace/My App",
             "3030"
         ]
+    );
+    let options = ["--start-id".to_string(), "s1".to_string()];
+    let cmd = serve(Path::new("/home/solace/app"), 3030, &options);
+    assert_eq!(
+        args(&cmd)[4..],
+        ["serve", "/home/solace/app", "3030", "--start-id", "s1"]
     );
     let cmd = desktop(&["running", "/home/solace/app"]);
     assert_eq!(
@@ -251,7 +257,8 @@ const FAKE_SERVER_BANNER: &str = "Solace listening on http://127.0.0.1:4321\n";
 
 /// Runs `distro/solace-desktop` with `sh` under its own temporary HOME. The HOME
 /// holds `profile` as `.profile` (`FAKE_BIN` stands for the folder of a fake
-/// `solace` that prints the banner; that folder is also on the inherited PATH)
+/// `solace` that prints the banner and keeps its arguments in `serve_args`;
+/// that folder is also on the inherited PATH)
 /// and an empty project folder (`PROJECT` in `args`). The script's input is a
 /// pipe holding one line, kept open until the script ends (as the app keeps it
 /// open while the server runs). Returns its output and the HOME.
@@ -269,7 +276,7 @@ fn run_desktop_script(
     let fake = bin.join("solace");
     fs::write(
         &fake,
-        "#!/bin/sh\necho \"Solace listening on http://127.0.0.1:$3\"\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/serve_args\"\necho \"Solace listening on http://127.0.0.1:$3\"\n",
     )
     .unwrap();
     assert!(
@@ -397,4 +404,30 @@ fn a_linux_path_becomes_the_distros_windows_path() {
     );
     assert_eq!(windows_path("/").as_deref(), Ok(r"\\wsl.localhost\Solace\"));
     assert!(windows_path(r"C:\Users").is_err());
+}
+
+#[test]
+fn the_apps_options_reach_solace_serve() {
+    if !cfg!(unix) {
+        return;
+    }
+    let (out, home) = run_desktop_script(
+        "options",
+        None,
+        &[
+            "serve",
+            "PROJECT",
+            "4321",
+            "--start-id",
+            "s1",
+            "--handoff",
+            "7b7d",
+        ],
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), FAKE_SERVER_BANNER);
+    assert_eq!(
+        fs::read_to_string(home.join("serve_args")).unwrap(),
+        "serve\n--port\n4321\n--start-id\ns1\n--handoff\n7b7d\n"
+    );
+    let _ = fs::remove_dir_all(home);
 }

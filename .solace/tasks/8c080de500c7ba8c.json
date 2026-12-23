@@ -1,0 +1,21 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\n\"The Solace server restarted while an agent was working\" never says why. The desktop app knows why it replaced a server, but only prints it.\n\n## Wanted\n- The error log records each server start and stop, with the reason when it is known:\n  - the project's window or the app was closed;\n  - the app replaced the server, because it had exited (with its exit code or signal) or gave no healthy answer;\n  - Solace restarted itself during a migration;\n  - it ended unexpectedly.\n- Each stop also records how long the server ran and which runs were open.\n- A server that is killed outright can't log its own end. If the last start has no matching stop, the next start logs an unexpected end.\n- The app keeps the server's last lines of error output and passes them on, because some crashes (such as a stack overflow) can't be logged from inside.\n- When the reason is known, the note in a conversation or on a task that says the server restarted also gives it.\n- The desktop app's own errors reach the log too.\n\n## Risks to handle\n- On Windows, the app runs outside WSL and can't easily write to the log inside it. Suggestion only: the app keeps the reason and hands it to the next server it starts, which writes it. One way for every platform is better than two.\n- A reason must match the right server. One left from an earlier stop must not be given for a later crash.\n- Several workspaces can have servers at the same time, so starts and stops are matched by workspace and server start ID.\n- Server output can contain private text. The log's rules in task:eb6e57502e71b7eb apply to it.\n- Closing a window must not become slower.\n\n## Where (for the agent)\n- `supervisor.tick_one`, `supervisor.why` and `supervisor.done_messages` (solace-app) build and print the reason.\n- `sidecar.spawn` copies the server's error output to the app's own. `sidecar.stop` ends a server, and `main` calls it when a window closes.\n- `board::server.serve` (solace-cli) is the server's start. I found no handling of the stop signal there.\n- `board::task_model.recover_project` and `tasks::strategy.end_strategy_runs` write the restart message. task:78a346e8940de73a changes the second one.\n\n## Not included\n- Changing when the app replaces a server, or asking before a window with working agents is closed. The log should show first whether either is needed.\n\n## Done when\n- Tests cover each reason above, including a killed server being reported at the next start.\n- A test shows that an old reason isn't reused for a later crash.\n- By hand, on a desktop build: kill the server while the app is open, and check that the log names the exit and the new server.",
+  "closedTime": 1797557858,
+  "column": "complete",
+  "createdTime": 1797528757,
+  "dependsOn": [
+    "eb6e57502e71b7eb"
+  ],
+  "feature": "58abe9225f587932",
+  "home": "solace-cli",
+  "id": "8c080de500c7ba8c",
+  "links": [],
+  "milestone": null,
+  "rank": 485.0,
+  "scope": [
+    "solace-app",
+    "solace-cli"
+  ],
+  "title": "log: record why a server stopped"
+}

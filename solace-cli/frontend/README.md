@@ -84,6 +84,13 @@ shown: the tab flashes (lit without motion under reduced motion) and reads
 "(needs attention)" to screen readers until the page is shown. The board,
 Strategy, Delivery and Design are open from the start, hidden, so they hear of
 what needs attention.
+At the menu's right end, `<solace-plan-usage>` (`plan_usage.gleam`) draws a meter
+for each signed-in agent program `GET /plan-usage` lists, asked again every 30
+seconds: its name and a bar for its `5-hour` limit ("not reported" when that
+percentage is unknown), with a second bar below for its `7-day` limit from 80%.
+Hover or keyboard focus lists every limit the server gives, with its percentage
+and reset countdown. It draws nothing when the server lists no program. A failed
+or unreadable reply keeps the last list.
 The shell owns the document font, base styles, menu and page-level drag rule.
 
 The theme is chosen on the Settings page (Dark mode). `index.html` applies the

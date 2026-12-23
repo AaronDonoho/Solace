@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "The plan usage bar in the top menu shows whichever limit is fullest, so it often shows the 7-day limit without saying so. Show the 5-hour limit instead, and add the 7-day limit only when it is nearly used up.\n\n**What the human sees**\n- Each signed-in agent program's bar shows its 5-hour limit: percentage, color and, from 50%, the time until it resets.\n- When that program's 7-day limit reaches 80%, a second bar for it appears below the 5-hour bar. It goes away when the limit is below 80% or has reset.\n- Claude Code and Codex behave the same, and each is judged on its own limits.\n- Hovering still lists every limit the program reports.\n- If the 5-hour percentage is unknown, its bar says \"not reported\". The 7-day figure never takes its place, but the second bar still appears from 80%.\n\n**Assumptions**\n- The human said \"above 80%\". This uses 80% or more, where the bar already turns red.\n- Extra limits, such as one for a single model (`7-day opus`, `Spark 5-hour`), stay in the hover list only.\n\n**Ask the human**\nHow should the two bars be told apart, and should the second one show its percentage and reset time as text? This was not specified.\n\n**Where it fits**\n- `plan_usage.fullest` picks the limit today, and `plan_usage.program_view` draws it. The server already sends both limits, named `5-hour` and `7-day` for both programs, so no server change is expected.\n- The meter is about 55px high in a 56px menu (from the review of task:bc9d1d03683d9560), so a second bar needs room made for it.\n- The guide (`knowledgebase.sections`, \"The menu bar\") and `README.md` describe the meter and need updating.\n\n**Done when**\n- Tests cover, for both programs: a 7-day limit fuller than the 5-hour one but below 80%, 79% and 80%, a 7-day reset passing, an unknown 5-hour percentage, and extra limits staying off the bars.\n- The existing tests for the fullest limit are updated to the new rule.\n- `priv/app.js` is rebuilt.",
+  "closedTime": 1797984825,
+  "column": "complete",
+  "createdTime": 1797620240,
+  "dependsOn": [],
+  "feature": "5e66292c378e750b",
+  "home": "solace-cli/frontend",
+  "id": "ebaeed0088818ba8",
+  "links": [],
+  "milestone": null,
+  "rank": 25.0,
+  "scope": [
+    "solace-cli/frontend"
+  ],
+  "title": "usage: 5-hour bar, 7-day from 80%"
+}

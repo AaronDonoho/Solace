@@ -1,0 +1,19 @@
+{
+  "archivedTime": null,
+  "body": "## Bug\nOn the Strategy page, an agent's `strategy decision` proposal is always refused, and only the command's usage text comes back. Decisions proposed from a board task still work.\n\ntask:4fbb1e8c3bb0c883 found the cause, but was completed after an investigation and a discussion, with no work run. The bug is still in the code.\n\n**Expected (D-254 point 3, D-255):** the proposal is shown to the human. Approving it adds the decision to `DECISIONS.md`, or changes the record that `## D-<n> <title>` names.\n\n## Where it fails (for the agent)\n- `board::strategy.strategy_command`: the proposal arm matches only `task | feature | milestone | vision`, so `decision` falls through to the final usage error. A decision takes no id, like `vision`.\n- `board::strategy.run_guard`: its list of proposals kept as a note when the run has ended also leaves out `decision`.\n- `src/reference/strategy-runs.txt` (`help strategy`) doesn't list `strategy decision`.\n- The layers below (`tasks::strategy.proposal`, `apply_proposal`, `decisions.append`) already handle decisions.\n\n## Done when\n- A test sends `strategy decision` through `strategy_command`, and the run gets a pending proposal. It fails on the old code.\n- Approving that proposal adds the record, and approving a `## D-<n> <title>` proposal changes that record.\n- A decision proposed after its run has ended is kept in the run's notes with its full text, like the other proposals.\n- `strategy decision <extra word>` gets a usage error that names `strategy decision`.\n- `help strategy` lists the command.",
+  "closedTime": 1797529988,
+  "column": "complete",
+  "createdTime": 1797528642,
+  "dependsOn": [],
+  "feature": "58abe9225f587932",
+  "home": "solace-cli",
+  "id": "ccccd8c690b6ced5",
+  "links": [],
+  "milestone": null,
+  "rank": 481.0,
+  "scope": [
+    "solace-cli",
+    "solace-cli/components"
+  ],
+  "title": "strategy: connect decision proposals"
+}

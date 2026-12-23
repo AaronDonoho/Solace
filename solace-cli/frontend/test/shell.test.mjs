@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { guard } from '../src/shell.mjs';
+import { guard, report_errors } from '../src/shell.mjs';
 import { follow_links, watch_titles } from '../src/task_link.mjs';
 
 class Node {
@@ -356,4 +356,60 @@ test('a title is asked for again once its cache expires', async () => {
   } finally {
     dom.restore();
   }
+});
+
+test('a page error reaches the log, and a server that cannot be reached is not asked again and again', async () => {
+  const calls = [];
+  let up = true;
+  const win = new EventTarget();
+  win.location = { href: 'http://127.0.0.1:4000/strategy?q=secret' };
+  win.fetch = async (url, init) => {
+    calls.push([String(url), init?.body]);
+    if (!up) throw new TypeError('Failed to fetch');
+    return { ok: true };
+  };
+  const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+  report_errors(win);
+  const boom = () => win.dispatchEvent(Object.assign(new Event('error'), { message: 'boom', filename: 'http://127.0.0.1:4000/app.js', lineno: 3, colno: 4 }));
+  boom();
+  boom();
+  await settle();
+  expect(calls).toEqual([['/page-errors', JSON.stringify({ kind: 'script', message: 'boom', where: '/app.js:3:4' })]]);
+
+  calls.length = 0;
+  up = false;
+  await win.fetch('/tasks?last=7').catch(() => {});
+  await win.fetch('/tasks?last=7').catch(() => {});
+  await settle();
+  expect(calls.map(c => c[0])).toEqual(['/tasks?last=7', '/tasks?last=7']);
+
+  calls.length = 0;
+  up = true;
+  await win.fetch('/vision');
+  await settle();
+  expect(calls.map(c => c[0])).toEqual(['/vision', '/page-errors']);
+  expect(JSON.parse(calls[1][1])).toEqual({ kind: 'request', message: 'no reply: GET /tasks', where: '/strategy' });
+});
+
+test('a request with no reply that its page does not catch is reported once', async () => {
+  const reports = [];
+  const win = new EventTarget();
+  win.location = { href: 'http://127.0.0.1:4000/strategy' };
+  let up = false;
+  win.fetch = async (url, init) => {
+    if (!up) throw new TypeError('Failed to fetch');
+    if (url === '/page-errors') reports.push(JSON.parse(init.body).message);
+    return { ok: true };
+  };
+  report_errors(win);
+  const reject = reason => win.dispatchEvent(Object.assign(new Event('unhandledrejection'), { reason }));
+  reject(await win.fetch('/tasks').catch(error => error));
+  up = true;
+  await win.fetch('/vision');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(reports).toEqual(['no reply: GET /tasks']);
+
+  reject(new TypeError('Failed to fetch'));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(reports).toEqual(['no reply: GET /tasks', 'unhandled rejection: Failed to fetch']);
 });

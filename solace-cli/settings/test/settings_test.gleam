@@ -12,6 +12,7 @@ import lustre/element
 import settings
 import skill_writes
 import solace_task
+import usage_summary
 
 pub fn main() -> Nil {
   gleeunit.main()
@@ -625,9 +626,10 @@ pub fn tabs_show_their_own_sections_test() {
     == int.compare(0, 1)
   assert int.compare(position("Languages"), position("Notifications"))
     == int.compare(0, 1)
-  assert int.compare(position("Notifications"), position("About"))
+  assert int.compare(position("Notifications"), position("Usage"))
     == int.compare(0, 1)
-  let assert [_, agents, appearance, languages, notifications, about] =
+  assert int.compare(position("Usage"), position("About")) == int.compare(0, 1)
+  let assert [_, agents, appearance, languages, notifications, usage, about] =
     string.split(page, "<div aria-labelledby=\"tab-")
   assert string.contains(agents, "id=\"panel-agents\"")
   assert !string.contains(agents, " hidden")
@@ -694,6 +696,11 @@ pub fn tabs_show_their_own_sections_test() {
   ])
   assert string.contains(about, " hidden")
   assert string.contains(about, "id=\"panel-about\"")
+  assert string.contains(usage, " hidden")
+  assert string.contains(usage, "id=\"panel-usage\"")
+  assert string.contains(usage, "Usage summary</h2>")
+  absent(usage, ["Sounds</h2>", "About</h2>"])
+  absent(about, ["Usage summary</h2>"])
   assert string.contains(about, "About</h2>")
   assert !string.contains(about, "Software version")
   assert string.contains(about, "Sustainable Use License 1.0")
@@ -714,12 +721,14 @@ pub fn tab_names_round_trip_test() {
   assert settings.tab_from("?tab=appearance") == settings.Appearance
   assert settings.tab_from("?tab=languages") == settings.Languages
   assert settings.tab_from("?tab=notifications") == settings.Notifications
+  assert settings.tab_from("?tab=usage") == settings.Usage
   assert settings.tab_from("?tab=about") == settings.About
   assert settings.tab_from("?tab=nope") == settings.Agents
   assert settings.tab_name(settings.Agents) == "agents"
   assert settings.tab_name(settings.Appearance) == "appearance"
   assert settings.tab_name(settings.Languages) == "languages"
   assert settings.tab_name(settings.Notifications) == "notifications"
+  assert settings.tab_name(settings.Usage) == "usage"
   assert settings.tab_name(settings.About) == "about"
 }
 
@@ -1365,4 +1374,136 @@ pub fn font_size_steps_stop_at_the_ends_test() {
 pub fn font_size_tooltip_names_the_hotkey_test() {
   let page = element.to_string(settings.view(settings.initial(False)))
   assert string.contains(page, "title=\"Hotkey: Ctrl + Mouse wheel\"")
+}
+
+/// Runs `act` in a stand-in browser whose clipboard takes text or refuses it:
+/// the text copied, the addresses asked and the messages sent.
+@external(javascript, "./browser.mjs", "with_browser")
+fn with_browser(
+  takes: Bool,
+  act: fn(fn(settings.Msg) -> Nil) -> Nil,
+) -> #(List(String), List(String), List(settings.Msg))
+
+/// The page after `msg`, with what its effects copied and asked and the
+/// messages they sent.
+fn after(
+  model: settings.Model,
+  msg: settings.Msg,
+  takes: Bool,
+) -> #(settings.Model, #(List(String), List(String), List(settings.Msg))) {
+  let #(model, effects) = settings.update(model, msg)
+  let seen =
+    with_browser(takes, fn(send) {
+      effect.perform(
+        effects,
+        send,
+        fn(_, _) { Nil },
+        fn(_) { Nil },
+        fn() { dynamic.nil() },
+        fn(_, _) { Nil },
+        fn(_, _) { Nil },
+        fn(_) { Nil },
+      )
+    })
+  #(model, seen)
+}
+
+fn usage_reply(n: Int, text: String) -> settings.Msg {
+  settings.UsageMsg(usage_summary.Loaded(
+    n,
+    "{\"text\":"
+      <> json.to_string(json.string(text))
+      <> ",\"notice\":null,\"versions\":[\"0.2.12\",\"0.2.9\"]}",
+  ))
+}
+
+fn usage_page(model: settings.Model) -> String {
+  element.to_string(settings.view(model))
+}
+
+/// The clipboard gets the text shown, before and after another choice; the
+/// button says so for a moment.
+pub fn the_copied_summary_is_the_one_shown_test() {
+  let copy = settings.UsageMsg(usage_summary.CopySummary)
+  let first = "Solace usage summary\n  Period: \"A\" & more"
+  let #(model, #(_, asked, _)) =
+    after(settings.initial(False), settings.TabShown(settings.Usage), True)
+  assert asked == ["/usage-summary?period=30&since="]
+  let model = settings.update(model, usage_reply(1, first)).0
+  assert string.contains(
+    usage_page(model),
+    "<pre class=\"usage-text\">"
+      <> element.to_string(element.text(first))
+      <> "</pre>",
+  )
+  let #(model, #(copied, _, sent)) = after(model, copy, True)
+  assert copied == [first]
+  let assert [done] = sent
+  let model = settings.update(model, done).0
+  assert string.contains(usage_page(model), ">Copied</button>")
+  let #(model, #(_, asked, _)) =
+    after(model, settings.UsageMsg(usage_summary.ChoosePeriod("90")), True)
+  assert asked == ["/usage-summary?period=90&since="]
+  let model = settings.update(model, usage_reply(2, "Second")).0
+  let page = usage_page(model)
+  assert string.contains(page, "<pre class=\"usage-text\">Second</pre>")
+  assert string.contains(page, ">Copy summary</button>")
+  assert after(model, copy, True).1.0 == ["Second"]
+  let #(_, #(_, asked, _)) =
+    after(model, settings.UsageMsg(usage_summary.ChooseSince("0.2.9")), True)
+  assert asked == ["/usage-summary?period=90&since=0.2.9"]
+}
+
+pub fn a_failed_copy_says_to_select_the_text_test() {
+  let model =
+    settings.update(settings.initial(False), settings.Select(settings.Usage)).0
+  let model = settings.update(model, usage_reply(1, "Summary")).0
+  let #(model, #(copied, _, sent)) =
+    after(model, settings.UsageMsg(usage_summary.CopySummary), False)
+  assert copied == []
+  let assert [failed] = sent
+  let page = usage_page(settings.update(model, failed).0)
+  assert string.contains(
+    page,
+    "Couldn&#39;t copy. Select the text and copy it yourself.",
+  )
+  assert string.contains(page, ">Copy summary</button>")
+  assert string.contains(page, "<pre class=\"usage-text\">Summary</pre>")
+  assert string.contains(
+    page,
+    "overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}",
+  )
+}
+
+/// A reply for an earlier choice never replaces the text of a later one.
+pub fn a_late_reply_keeps_the_later_choice_test() {
+  let choose = fn(period) {
+    settings.UsageMsg(usage_summary.ChoosePeriod(period))
+  }
+  let model = settings.update(settings.initial(False), choose("90")).0
+  let model = settings.update(model, choose("all")).0
+  let model = settings.update(model, usage_reply(2, "Everything")).0
+  assert settings.update(model, usage_reply(1, "Ninety days")).0 == model
+  assert model.usage.text == "Everything"
+}
+
+/// An empty record and a failed load each say so, with nothing to copy.
+pub fn usage_says_why_there_is_no_summary_test() {
+  let opened =
+    settings.update(settings.initial(False), settings.Select(settings.Usage)).0
+  let shown = fn(reply) {
+    usage_page(
+      settings.update(opened, settings.UsageMsg(usage_summary.Loaded(1, reply))).0,
+    )
+  }
+  let empty =
+    shown(
+      "{\"text\":null,\"notice\":\"Nothing recorded yet.\",\"versions\":[]}",
+    )
+  assert string.contains(empty, "Nothing recorded yet.")
+  assert !string.contains(empty, ">Copy summary</button>")
+  assert !string.contains(empty, "usage-period")
+  let failed = shown("{\"error\":\"E7001 no\"}")
+  assert string.contains(failed, "The usage summary couldn&#39;t be loaded.")
+  assert !string.contains(failed, ">Copy summary</button>")
 }

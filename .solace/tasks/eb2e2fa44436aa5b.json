@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nThe `js_tests` command in `solace-cli/components` fails: 51 tests pass and 1 fails. The failing test is \"A11: <solace-task> uses only the HTTP API, including live task and workflow updates\" in `test/task_api.test.mjs`, with `model after cancel: confirming \"\" -> \"cancel\"`.\n\n## Cause\nPressing Cancel or Complete now opens a question inside the app (`solace_task.editor_events` sets `confirming`; `ConfirmAction` sends the action). The test still expects the browser's own confirm box and an unchanged model. `solace_task_test.complete_and_cancel_ask_in_the_app_test` covers the current behavior and passes, so the test is out of date, not the product.\n\n## Done when\n- The test checks the current behavior: Cancel and Complete send nothing until confirmed, dismissing changes nothing, and confirming sends one action.\n- The later steps of the same test, which don't run today because it stops early, pass too.\n- `run js_tests` passes in full.\n- No product code changes unless those later steps show a real bug.",
+  "closedTime": 1797987180,
+  "column": "cancelled",
+  "createdTime": 1797982872,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-cli/components",
+  "id": "eb2e2fa44436aa5b",
+  "links": [],
+  "milestone": null,
+  "rank": 138.0,
+  "scope": [
+    "solace-cli/components"
+  ],
+  "title": "tests: task details' browser test expects the old Complete and Cancel question"
+}

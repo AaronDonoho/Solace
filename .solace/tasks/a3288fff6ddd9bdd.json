@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nWhen the Strategy page opens, it applies the updates it missed over several short turns. Reading the code while fixing the same thing on the board (task:332b1059d97e44a3) showed three gaps. None was reproduced by a run.\n\n- **A late project list blocks the page.** If the project list loads after the updates, `strategy.settle` applies them all in one step. The board's same case took about 60 ms.\n- **New events between turns are treated as old.** `Live` messages are held while `caught_up` is false, so a run that starts needing the human between turns doesn't flag the page (`attention`).\n- **A turn left from a closed stream isn't ignored.** The next turn is a plain `CaughtUp`, so one scheduled before `Disconnected` or `BaseChanged` can mark the new stream as caught up too early.\n\n## Wanted\nClose the three gaps. The board's `solace_board.settle`, `solace_board.apply_due` and `solace_board.settled` are a working example.\n\n## Done when\n- A test for each gap fails on the old code and passes on the new.\n- `run js_tests` and `test --all` in `solace-cli/strategy` pass.",
+  "closedTime": 1798005199,
+  "column": "complete",
+  "createdTime": 1798004564,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-cli/strategy",
+  "id": "a3288fff6ddd9bdd",
+  "links": [],
+  "milestone": null,
+  "rank": 120.0,
+  "scope": [
+    "solace-cli/strategy"
+  ],
+  "title": "Strategy page: start-up replay can miss an attention flag and still block the page"
+}

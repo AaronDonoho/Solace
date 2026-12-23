@@ -61,6 +61,13 @@ pub(crate) struct Kind {
     pub discover: fn() -> Vec<Value>,
     /// Whether an error says the model a run asked for is off the offer.
     pub gone: fn(&str) -> bool,
+    /// The plan limits an event in this agent's log reports, as
+    /// `board::plan_usage` keeps them; none for any other event.
+    pub usage: fn(&Value) -> Vec<Value>,
+    /// Asks the program itself for its plan limits, with no model call, and
+    /// gives none when it has no readable answer; absent when only its logs
+    /// report them.
+    pub ask_usage: Option<fn() -> Option<Vec<Value>>>,
 }
 
 pub(crate) const KINDS: &[Kind] = &[
@@ -80,6 +87,8 @@ pub(crate) const KINDS: &[Kind] = &[
         update: None,
         discover: codex_models,
         gone: model_gone,
+        usage: |_| Vec::new(),
+        ask_usage: Some(crate::board::plan_usage::codex_usage),
     },
     Kind {
         name: "claude",
@@ -97,6 +106,8 @@ pub(crate) const KINDS: &[Kind] = &[
         update: Some((claude_update, claude_update_whole)),
         discover: claude_models,
         gone: model_gone,
+        usage: crate::board::plan_usage::claude_usage,
+        ask_usage: None,
     },
 ];
 
@@ -209,7 +220,7 @@ pub(crate) fn refresh(k: &'static Kind) {
     if !found.is_empty()
         && let Err(e) = note_models(&models_path(), k, found)
     {
-        eprintln!("solace: could not record {}'s models: {}", k.label, e.0);
+        crate::error_log::error("board::agents.refresh", &format!("solace: could not record {}'s models", k.label), Some(&e.0));
     }
     REFRESHING.lock().unwrap().remove(k.name);
 }
@@ -251,78 +262,32 @@ fn mark_stale(agent: &str) {
     if all[agent].is_object() {
         all[agent]["time"] = json!(0);
         if let Err(e) = save_models(&path, &all) {
-            eprintln!("solace: could not mark {agent}'s models stale: {}", e.0);
+            crate::error_log::error("board::agents.mark_stale", &format!("solace: could not mark {agent}'s models stale"), Some(&e.0));
         }
     }
 }
 
-/// Codex's models, asked of `codex app-server` over its stdio: JSON-RPC
-/// `initialize`, then `model/list`, paging by cursor. Hidden models are left
-/// out; each model keeps its slug (what `-m` takes), the efforts Codex says it
-/// supports and its default effort. No answer keeps the presets.
+/// Codex's models, asked of `codex app-server`: `model/list`, paging by
+/// cursor. Hidden models are left out; each model keeps its slug (what `-m`
+/// takes), the efforts Codex says it supports and its default effort. No
+/// answer keeps the presets.
 fn codex_models() -> Vec<Value> {
-    if !on_path("codex") {
-        return vec![];
-    }
-    let Ok(mut child) = Command::new("codex").arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
-    else {
-        return vec![];
-    };
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill();
-        return vec![];
-    };
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    // One deadline for the whole discovery, not one per line: a program that
-    // answers slowly must not make the pages add up to hours of waiting.
-    let deadline = Instant::now() + CODEX_DEADLINE;
-    std::thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let answer = |stdin: &mut std::process::ChildStdin, id: u64, method: &str, params: Value| -> Option<Value> {
-        writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).ok()?;
-        stdin.flush().ok()?;
-        for _ in 0..400 {
-            let line = rx.recv_timeout(deadline.checked_duration_since(Instant::now())?).ok()?;
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if v["id"] == json!(id) {
-                    return Some(v["result"].clone());
-                }
-            }
-        }
-        None
-    };
+    let Some(mut server) = crate::board::codex::AppServer::open(CODEX_DEADLINE) else { return vec![] };
     let mut models = vec![];
-    let mut asked = false;
-    if answer(&mut stdin, 1, "initialize", json!({"clientInfo":{"name":"solace","version":"1"}})).is_some() {
-        let _ = writeln!(stdin, "{}", json!({"jsonrpc":"2.0","method":"initialized"}));
-        let _ = stdin.flush();
-        asked = true;
-        let mut cursor: Option<String> = None;
-        for page in 0..20 {
-            let mut params = json!({"includeHidden": false, "limit": 100});
-            if let Some(c) = &cursor {
-                params["cursor"] = json!(c);
-            }
-            let Some(r) = answer(&mut stdin, 2 + page, "model/list", params) else {
-                asked = false;
-                break;
-            };
-            models.extend(codex_page(&r));
-            cursor = r["nextCursor"].as_str().map(String::from);
-            if cursor.is_none() {
-                break;
-            }
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let mut params = json!({"includeHidden": false, "limit": 100});
+        if let Some(c) = &cursor {
+            params["cursor"] = json!(c);
+        }
+        let Some(r) = server.ask("model/list", Some(params)) else { return vec![] };
+        models.extend(codex_page(&r));
+        cursor = r["nextCursor"].as_str().map(String::from);
+        if cursor.is_none() {
+            break;
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    if asked { models } else { vec![] }
+    models
 }
 
 /// The models one `model/list` answer offers: hidden ones are left out, and
@@ -465,7 +430,7 @@ pub(super) fn model_gone(error: &str) -> bool {
 
 /// The agent kind whose own sign-in model `m` uses: none for a model with its
 /// own endpoint (and key) or its own program.
-fn sign_in(m: &Value) -> Option<&'static Kind> {
+pub(super) fn sign_in(m: &Value) -> Option<&'static Kind> {
     if m.get("endpoint").is_some() || !m["run"].is_null() {
         return None;
     }
@@ -858,7 +823,7 @@ pub(super) fn observe(
 /// what its log says about its sign-in's usage limit or expiry.
 pub(crate) fn after_run(m: &Value, log: &Path, started: u64, outcome: Option<&str>) {
     if let Err(e) = observe(&holds_path(), m, log, now(), started, outcome, &zone_offset) {
-        eprintln!("solace: could not record the agent's sign-in: {}", e.0);
+        crate::error_log::error("board::agents.after_run", "solace: could not record the agent's sign-in", Some(&e.0));
     }
     forget_local();
 }
@@ -948,15 +913,10 @@ pub(super) fn missing_program(m: &Value) -> String {
 /// Why model `m`'s run stopped, in words a human can act on, when its output
 /// says its sign-in expired or its program needs an update.
 pub(crate) fn stopped(m: &Value, entries: &[Value]) -> Option<String> {
-    if !m["run"].is_null() {
-        return None;
-    }
     let k = kind(m["agent"].as_str()?)?;
-    if sign_in(m).is_some() && said(entries, k.signed_out, k.signed_out_whole) {
-        return Some(sign_in_message(k));
-    }
-    match k.update {
-        Some((update, whole)) if said(entries, update, whole) => Some(update_message(k)),
+    match stop_kind(m, entries)? {
+        SIGN_IN_EXPIRED => Some(sign_in_message(k)),
+        UPDATE_NEEDED => Some(update_message(k)),
         _ => None,
     }
 }
@@ -1310,4 +1270,32 @@ pub(crate) fn refresh_all() {
             refresh(k);
         }
     }
+}
+
+pub(crate) const SIGN_IN_EXPIRED: &str = "sign-in expired";
+
+pub(crate) const UPDATE_NEEDED: &str = "update needed";
+
+pub(crate) const USAGE_LIMIT: &str = "usage limit";
+
+/// The kind of stop model `m`'s run output shows, as the error log names it:
+/// an expired sign-in, a needed update or a usage limit.
+pub(crate) fn stop_kind(m: &Value, entries: &[Value]) -> Option<&'static str> {
+    if !m["run"].is_null() {
+        return None;
+    }
+    let k = kind(m["agent"].as_str()?)?;
+    if sign_in(m).is_some() && said(entries, k.signed_out, k.signed_out_whole) {
+        return Some(SIGN_IN_EXPIRED);
+    }
+    if k.update.is_some_and(|(update, whole)| said(entries, update, whole)) {
+        return Some(UPDATE_NEEDED);
+    }
+    limit_hit(k, entries).map(|_| USAGE_LIMIT)
+}
+
+/// Whether agent `k` is installed and signed in; one that reached its usage
+/// limit still is.
+pub(super) fn signed_in(k: &Kind) -> bool {
+    availability(&json!({"agent": k.name})).is_none_or(|s| s.retry && !s.sign_in)
 }

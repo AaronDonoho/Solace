@@ -148,7 +148,7 @@ pub fn condense(output: &str) -> String {
 
 /// Kills `child` and every process it started (its process group).
 pub fn kill_group(child: &mut std::process::Child) {
-    let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
+    kill_process_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -215,12 +215,13 @@ pub struct ProbeRun {
 
 /// Runs a prepared probe command and keeps its output even when the timeout
 /// stops it. A private PID namespace stops programs it detached, and a log
-/// past `PROBE_OUTPUT_BYTES` stops a probe that only prints.
+/// past `PROBE_OUTPUT_BYTES` stops a probe that only prints. Its input is
+/// empty, as in `captured`.
 pub fn run_probe(root: &Path, mut cmd: Command, timeout: u64) -> Result<ProbeRun, Failure> {
     use std::os::unix::process::CommandExt;
     let log = root.join(".solace").join(format!("command-{}.log", unique_id()));
     let out = fs::File::create(&log)?;
-    let mut child = cmd.process_group(0).stdout(out.try_clone()?).stderr(out).spawn()?;
+    let mut child = cmd.process_group(0).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).spawn()?;
     let start = Instant::now();
     let (status, cut_short) = wait_or_kill_bounded(&mut child, Duration::from_secs(timeout), Some((&log, PROBE_OUTPUT_BYTES)))?;
     let output =
@@ -299,7 +300,8 @@ const CUT_NOTE: &[u8] = b"\n[probe output cut short]\n";
 
 /// Runs `argv` in `root` as `command` does: its exit status, or `None` when
 /// it ran past `timeout` and was stopped, its seconds, and its whole output
-/// with terminal color codes removed.
+/// with terminal color codes removed. Its input is empty: the one it would
+/// inherit carries the agent's commands to `solace mcp`.
 pub(crate) fn captured(
     root: &Path,
     argv: &[String],
@@ -310,7 +312,7 @@ pub(crate) fn captured(
     let mut cmd = prepared(root, argv, sandbox)?;
     let log = root.join(".solace").join(format!("command-{}.log", unique_id()));
     let out = fs::File::create(&log)?;
-    let mut child = cmd.process_group(0).stdout(out.try_clone()?).stderr(out).spawn()?;
+    let mut child = cmd.process_group(0).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).spawn()?;
     let start = Instant::now();
     let status = wait_or_kill(&mut child, Duration::from_secs(timeout))?;
     let secs = start.elapsed().as_secs_f64();
@@ -322,4 +324,9 @@ pub(crate) fn captured(
 /// The refusal of a command stopped at its time limit, followed by `output`.
 pub(crate) fn timed_out<T>(program: &str, timeout: u64, output: &str) -> Result<T, Failure> {
     error("E6012", program, format!("timed out after {timeout}s")).map_err(|Failure(message, code)| Failure(message + output, code))
+}
+
+/// Kills process `pid` and, when it leads a process group, the whole group.
+pub(crate) fn kill_process_group(pid: u32) {
+    let _ = Command::new("kill").args(["-KILL", "--", &format!("-{pid}"), &pid.to_string()]).stderr(Stdio::null()).status();
 }

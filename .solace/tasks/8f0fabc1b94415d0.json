@@ -1,0 +1,19 @@
+{
+  "archivedTime": null,
+  "body": "Minor, non-blocking findings from reviews, one note each, filed when the reviewed task was completed.",
+  "closedTime": null,
+  "column": "planning",
+  "createdTime": 1798005199,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-cli/strategy",
+  "id": "8f0fabc1b94415d0",
+  "links": [],
+  "milestone": null,
+  "rank": 121.0,
+  "scope": [
+    "solace-cli/strategy"
+  ],
+  "techDebt": true,
+  "title": "Strategy page: start-up replay can miss an attention flag and still block the page"
+}

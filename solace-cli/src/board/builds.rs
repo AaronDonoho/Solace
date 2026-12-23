@@ -613,9 +613,9 @@ pub fn file_task(top: &Path, id: &str, n: &str, body: &Value) -> Result<Value, F
     }
     if let Some(tid) = step["task"].as_str()
         && let Ok(path) = super::task_model::task_path(top, tid)
-        && let Ok(existing) = super::task_model::read_task(top, &path)
+        && path.exists()
     {
-        return Ok(existing);
+        return super::task_model::read_task(top, &path);
     }
     let project = step["project"].as_str().unwrap_or(".").to_string();
     let root = crate::scope::path(top, &project);

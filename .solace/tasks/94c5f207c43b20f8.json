@@ -1,0 +1,19 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\n`run draft_flow` (`solace-cli`) fails every time (3 of 3 runs on 0.2.13): `could not focus the edit-body editor`. The note half of the flow passes. The script then clicks a button starting with \"Edit\" on a task page, waits 100 ms, and finds no usable description editor.\n\nNot known yet: whether a person is affected (Edit doesn't open a working description editor) or only the script is wrong (it clicks another button, or doesn't wait long enough).\n\n## Wanted\nFind the cause first. If the page is broken, fix the page. If only the script is wrong, fix the script without weakening what it checks.\n\n## Where to look\n`tests/draft_flow.py` (`click_text`, `type_in`), `solace_task.details_view`, `solace_task.resume`, `src/md_editor.mjs` in `solace-cli/components`.\n\n## Done when\n- The summary says whether people were affected.\n- `run draft_flow` passes three times in a row and still checks that note and description drafts come back and are cleared.\n- If the page was broken, a test fails on the old code.",
+  "closedTime": 1798004075,
+  "column": "complete",
+  "createdTime": 1798001466,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-cli",
+  "id": "94c5f207c43b20f8",
+  "links": [],
+  "milestone": null,
+  "rank": 512.0,
+  "scope": [
+    "solace-cli",
+    "solace-cli/components"
+  ],
+  "title": "Editing a task's description: find out why the draft_flow browser test fails"
+}

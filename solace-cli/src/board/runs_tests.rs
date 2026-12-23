@@ -34,7 +34,7 @@ fn a_missing_program_is_reported_plainly_at_launch() {
     let dir = testing::Scratch::new();
     let log = dir.join("log.jsonl");
     let m = json!({"agent":"codex","run":["solace-no-such-program"]});
-    let e = spawn_agent(&p.root, &dir, &log, &m, "", &[], None, false, ["t", "r"], 60).unwrap_err();
+    let e = spawn_agent(&p.root, &dir, &log, &m, "", &[], None, false, ["t", "r", "s"], 60).unwrap_err();
     assert_eq!(e.0, "solace-no-such-program is not installed. Install it, then start the task again.");
 }
 
@@ -533,7 +533,7 @@ fn a_launch_names_its_timeout_for_the_agents_wait() {
     let dir = testing::Scratch::new();
     let log = dir.join("env.txt");
     let m = json!({"agent":"codex","run":["sh","-c","cat >/dev/null; env"]});
-    let mut child = spawn_agent(&p.root, &dir, &log, &m, "", &[], None, false, ["t", "r"], 7200).unwrap();
+    let mut child = spawn_agent(&p.root, &dir, &log, &m, "", &[], None, false, ["t", "r", "s"], 7200).unwrap();
     child.wait().unwrap();
     let env = std::fs::read_to_string(&log).unwrap();
     assert!(env.lines().any(|line| line == "SOLACE_LAUNCH_TIMEOUT_SECS=7200"), "{env}");
@@ -714,5 +714,269 @@ fn a_plain_discussion_reply_holds_attention() {
     assert_eq!(saved["runs"][0]["state"], "waiting");
     assert_eq!(saved["attention"]["reason"], crate::board::task_model::DISCUSSION_WAITING);
     assert_eq!(saved["attention"]["hold"], true);
+}
+
+/// A running strategy run `r1` with no notes: its root and its record's path.
+fn strategy_record() -> (testing::Project, std::path::PathBuf, std::path::PathBuf) {
+    let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let top = scope::top(&p.root);
+    let runs = top.join(".solace/strategy/runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    let record = runs.join("r1.json");
+    std::fs::write(&record, json!({"id":"r1","kind":"strategy","state":"running","notes":[],"questions":[]}).to_string()).unwrap();
+    (p, top, record)
+}
+
+/// Supervises `r1`'s agent with `timeout`, its log at `log`.
+fn supervise_for(watch: Watch, child: &mut std::process::Child, log: &Path, timeout: Duration) -> Result<bool, Failure> {
+    supervise(watch, "r1", child, log, &json!({}), false, false, timeout, GRACEFUL_EXIT)
+}
+
+/// A record that is missing or damaged for a moment doesn't end its run: the
+/// agent is watched until its own timeout.
+#[test]
+fn a_strategy_run_outlives_a_brief_failed_read() {
+    let timeout = Duration::from_millis(1200);
+    for damage in [testing::cut_short as fn(&Path), |path| std::fs::remove_file(path).unwrap()] {
+        let (_p, top, record) = strategy_record();
+        let mut child = Command::new("sleep").arg("45").process_group(0).spawn().unwrap();
+        let start = Instant::now();
+        let watched = testing::while_broken(&record, damage, || {
+            supervise_for(Watch::Strategy(&top), &mut child, &top.join(".solace/r1.log"), timeout)
+        });
+        lockdown::kill_group(&mut child);
+        assert!(watched.unwrap());
+        assert!(start.elapsed() >= timeout);
+        let run = tasks::strategy_run(&top, "r1").unwrap();
+        assert!(run["notes"][0]["text"].as_str().unwrap().contains("task timeout"), "{run}");
+    }
+}
+
+/// A task's run goes on when its shared file, or only its local one, can't be
+/// read for a moment; its agent's commands wait for it too.
+#[test]
+fn a_task_run_outlives_a_brief_failed_read() {
+    let timeout = Duration::from_millis(1200);
+    for local in [false, true] {
+        let (p, tid, mut child) = supervised(json!({"id":"r1","kind":"work","state":"running"}));
+        let shared = task_path(&scope::top(&p.root), &tid).unwrap();
+        let file = if local { crate::board::task_model::local_path(&shared) } else { shared };
+        testing::while_broken(&file, testing::cut_short, || agent_guard(&p.root, &tid, "r1", &["view", "app"], &[])).unwrap();
+        let start = Instant::now();
+        let watched = testing::while_broken(&file, testing::cut_short, || {
+            supervise_for(Watch::Task(&p.root, &tid), &mut child, &p.root.join(".solace/r1.log"), timeout)
+        });
+        lockdown::kill_group(&mut child);
+        assert!(watched.unwrap(), "local: {local}");
+        assert!(start.elapsed() >= timeout);
+        let t = task(&p.root, &tid).unwrap();
+        assert!(t["notes"].as_array().unwrap().iter().any(|n| n["text"] == "task timeout"), "{t}");
+    }
+}
+
+/// A record that stays missing or damaged ends the watch with its reason after
+/// the retry time, and the agent's whole process group is gone by then.
+#[test]
+fn an_agent_that_cannot_be_watched_is_stopped() {
+    for (damage, reason) in [
+        ((|path| std::fs::remove_file(path).unwrap()) as fn(&Path), "unknown strategy run r1: it has no record"),
+        (testing::cut_short, "r1.json can't be read: EOF"),
+    ] {
+        let (_p, top, record) = strategy_record();
+        damage(&record);
+        let left = std::fs::read(&record).ok();
+        let mut child =
+            Command::new("sh").args(["-c", "sleep 45 & wait"]).stdout(std::process::Stdio::piped()).process_group(0).spawn().unwrap();
+        let start = Instant::now();
+        let e = supervise_for(Watch::Strategy(&top), &mut child, &top.join(".solace/r1.log"), Duration::from_secs(3600)).unwrap_err().0;
+        assert!(e.starts_with("E7023") && e.contains(reason), "{e}");
+        assert_eq!(std::fs::read(&record).ok(), left);
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(start.elapsed() >= jsonx::READ_RETRY);
+        // The pipe closes only when the agent's own child is gone too.
+        std::io::Read::read_to_end(&mut child.stdout.take().unwrap(), &mut vec![]).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
+}
+
+/// A plain-text reply is saved once, and the conversation waits for the human,
+/// when the record can't be read as the agent exits or as the reply is saved.
+#[test]
+fn a_reply_is_kept_when_its_record_fails_briefly() {
+    let (_p, top, record) = strategy_record();
+    let log = top.join(".solace/r1.log");
+    std::fs::write(&log, json!({"type":"item.completed","item":{"type":"agent_message","text":"Start small."}}).to_string()).unwrap();
+    let mut child = Command::new("true").process_group(0).spawn().unwrap();
+    let exited = testing::while_broken(&record, testing::cut_short, || {
+        supervise_for(Watch::Strategy(&top), &mut child, &log, Duration::from_secs(3600))
+    });
+    assert_eq!(exited.unwrap_err().1, REPLIED);
+    testing::while_broken(&record, testing::cut_short, || Watch::Strategy(&top).reply("r1", "Then grow.".into())).unwrap();
+    let run = tasks::strategy_run(&top, "r1").unwrap();
+    assert_eq!(run["state"], "waiting");
+    let notes: Vec<&Value> = run["notes"].as_array().unwrap().iter().map(|n| &n["text"]).collect();
+    assert_eq!(notes, ["Start small.", "Then grow."]);
+}
+
+/// A run past its timeout is logged as a timeout.
+#[test]
+fn a_timed_out_run_is_logged() {
+    let (p, tid, mut child) = supervised(json!({"id":"r1","kind":"work","state":"running"}));
+    let log = p.root.join(".solace/r1.log");
+    let errors = crate::error_log::with_log(&p.root.join("error-log"), || {
+        supervise(Watch::Task(&p.root, &tid), "r1", &mut child, &log, &json!({}), false, false, Duration::from_millis(200), GRACEFUL_EXIT)
+            .unwrap();
+        crate::error_log::logged(crate::error_log::Severity::Error)
+    });
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!((&errors[0]["message"], &errors[0]["task"]), (&json!("run failed: timeout"), &json!(tid)));
+}
+
+/// A conversation whose record can't be read is logged with Solace's reason.
+#[test]
+fn a_conversation_whose_record_is_gone_is_logged_with_why() {
+    let (_p, top, record) = strategy_record();
+    std::fs::remove_file(&record).unwrap();
+    let errors = crate::error_log::with_log(&top.join("error-log"), || {
+        let e = Watch::Strategy(&top).run("r1").unwrap_err();
+        assert!(Watch::Strategy(&top).fail("r1", &e.0, crate::board::run_log::RunFailure::Solace).is_err());
+        crate::error_log::logged(crate::error_log::Severity::Error)
+    });
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let e = &errors[0];
+    assert_eq!((&e["run"], &e["code"]), (&json!("r1"), &json!("E7023")));
+    assert!(e["cause"].as_str().unwrap().contains("it has no record"), "{e}");
+}
+
+/// A run's start and end are logged as events, with how it ended.
+#[test]
+fn a_runs_start_and_end_are_logged() {
+    let run = json!({"id":"r1","kind":"investigate","model":"m1","state":"running","started":1});
+    let (p, tid, _child) = crate::board::tests::launched(run, Command::new("true").spawn().unwrap());
+    let mut t = crate::board::task_model::task(&p.root, &tid).unwrap();
+    t["runs"][0]["log"] = json!(p.root.join(".solace/board/r1.jsonl"));
+    crate::tasks::put(&crate::board::task_model::open(&p.root).unwrap(), &t).unwrap();
+    // The agent reads its whole brief, so writing it never meets a closed pipe.
+    let m = json!({"id":"m1","run":["sh","-c","cat > /dev/null"]});
+    let events = crate::error_log::with_log(&p.root.join("error-log"), || {
+        let _ = agent_process(&p.root, &t, "r1", &m, true, false);
+        crate::error_log::logged(crate::error_log::Severity::Event)
+    });
+    let said: Vec<_> = events.iter().map(|e| (e["message"].clone(), e["run"].clone(), e["outcome"].clone())).collect();
+    assert_eq!(said, [(json!("run started"), json!("r1"), Value::Null), (json!("run ended"), json!("r1"), json!("failed"))], "{events:?}");
+}
+
+/// Runs `body` where the human's Claude Code folder is `human` and `claude`
+/// prints the folders it was given, and no other variable: one may hold a key.
+fn with_claude(test: &str, body: impl FnOnce(&Path)) {
+    let path = format!("{{dir}}/bin:{}", env::var("PATH").unwrap());
+    let vars = [("PATH", Some(path.as_str())), ("CLAUDE_CONFIG_DIR", Some("{dir}/human")), ("CLAUDE_SECURESTORAGE_CONFIG_DIR", None)];
+    testing::with_environment(&format!("board::runs::tests::{test}"), &vars, |dir| {
+        for folder in ["bin", "human", "run"] {
+            fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let script = "#!/bin/sh\ncat >/dev/null\nenv | grep -E '^CLAUDE_(SECURESTORAGE_)?CONFIG_DIR='\n";
+        testing::write_program(&dir.join("bin/claude"), script);
+        body(dir)
+    });
+}
+
+/// Launches Claude Code in `dir`'s `run` folder and gives what it printed.
+fn launch_claude(dir: &Path, persistent: bool) -> String {
+    let log = dir.join("log.txt");
+    let m = json!({"agent":"claude","model":"m"});
+    spawn_agent(dir, &dir.join("run"), &log, &m, "", &[], None, persistent, ["t1", "r1", "s1"], 60).unwrap().wait().unwrap();
+    fs::read_to_string(log).unwrap()
+}
+
+/// A sign-in file holding `token`, which expires at `expires` (ms).
+fn claude_sign_in(token: &str, expires: u64) -> String {
+    json!({"claudeAiOauth":{"accessToken":token,"refreshToken":token,"expiresAt":expires}}).to_string()
+}
+
+/// The messages `f` logs as events, and every event as text.
+fn logged_events(dir: &Path, f: impl FnOnce()) -> (Vec<String>, String) {
+    let events = crate::error_log::with_log(&dir.join("error-log"), || {
+        f();
+        crate::error_log::logged(crate::error_log::Severity::Event)
+    });
+    (events.iter().map(|e| e["message"].as_str().unwrap().to_string()).collect(), json!(events).to_string())
+}
+
+#[test]
+fn a_claude_run_keeps_its_sign_in_in_the_humans_store() {
+    with_claude("a_claude_run_keeps_its_sign_in_in_the_humans_store", |dir| {
+        fs::write(dir.join("human/.credentials.json"), claude_sign_in("human-token", 1000)).unwrap();
+        let env = launch_claude(dir, true);
+        let has = |name: &str, folder: &str| env.lines().any(|l| l == format!("{name}={}", dir.join(folder).display()));
+        assert!(has("CLAUDE_SECURESTORAGE_CONFIG_DIR", "human") && has("CLAUDE_CONFIG_DIR", "run"), "{env}");
+        assert_eq!(fs::read_link(dir.join("run/.credentials.json")).unwrap(), dir.join("human/.credentials.json"));
+    });
+}
+
+#[test]
+fn a_launch_without_its_own_folder_keeps_the_default_sign_in_store() {
+    with_claude("a_launch_without_its_own_folder_keeps_the_default_sign_in_store", |dir| {
+        let env = launch_claude(dir, false);
+        assert!(!env.contains("CLAUDE_SECURESTORAGE_CONFIG_DIR"), "{env}");
+    });
+}
+
+#[test]
+fn a_newer_private_sign_in_is_kept_and_logged_at_launch() {
+    with_claude("a_newer_private_sign_in_is_kept_and_logged_at_launch", |dir| {
+        let (human, private) = (dir.join("human/.credentials.json"), dir.join("run/.credentials.json"));
+        fs::write(&human, claude_sign_in("human-token", 1000)).unwrap();
+        launch_claude(dir, true);
+        fs::remove_file(&private).unwrap();
+        fs::write(&private, claude_sign_in("private-token", 2000)).unwrap();
+        let (messages, whole) = logged_events(dir, || drop(launch_claude(dir, true)));
+        assert_eq!(fs::read_to_string(&private).unwrap(), claude_sign_in("private-token", 2000));
+        assert_eq!(fs::read_to_string(&human).unwrap(), claude_sign_in("human-token", 1000));
+        assert_eq!(messages, ["private Claude Code sign-in found, newer than the human's"]);
+        assert!(whole.contains("\"r1\"") && !whole.contains("-token"), "{whole}");
+    });
+}
+
+/// A failed refresh leaves empty tokens in a file written later than the good one.
+#[test]
+fn an_older_or_emptied_private_sign_in_gives_way_to_the_humans() {
+    with_claude("an_older_or_emptied_private_sign_in_gives_way_to_the_humans", |dir| {
+        let (human, private) = (dir.join("human/.credentials.json"), dir.join("run/.credentials.json"));
+        fs::write(&human, claude_sign_in("human-token", 2000)).unwrap();
+        for (i, copy) in
+            [claude_sign_in("private-token", 1000), claude_sign_in("private-token", 2000), claude_sign_in("", 3000)].iter().enumerate()
+        {
+            let _ = fs::remove_file(&private);
+            fs::write(&private, copy).unwrap();
+            let (messages, whole) = logged_events(&dir.join(i.to_string()), || drop(launch_claude(dir, true)));
+            assert_eq!(fs::read_link(&private).unwrap(), human, "{copy}");
+            assert_eq!(fs::read_to_string(&human).unwrap(), claude_sign_in("human-token", 2000));
+            assert_eq!(messages, ["private Claude Code sign-in found, not newer than the human's"]);
+            assert!(!whole.contains("-token"), "{whole}");
+        }
+    });
+}
+
+#[test]
+fn a_newer_private_sign_in_outlives_its_runs_folder() {
+    with_claude("a_newer_private_sign_in_outlives_its_runs_folder", |dir| {
+        fs::write(dir.join("human/.credentials.json"), claude_sign_in("human-token", 2000)).unwrap();
+        for (expires, kept) in [(3000, true), (1000, false)] {
+            let (p, tid, mut child) = launched(json!({"id":"r1","kind":"work","state":"ended"}), Command::new("true").spawn().unwrap());
+            child.wait().unwrap();
+            let mut t = task(&p.root, &tid).unwrap();
+            t["conversation"] = json!({"home":"r1"});
+            crate::tasks::put(&open(&p.root).unwrap(), &t).unwrap();
+            let run = conversation_dir(&p.root, &tid, "r1").unwrap();
+            fs::create_dir_all(run.join("projects")).unwrap();
+            fs::write(run.join("settings.json"), "{}").unwrap();
+            fs::write(run.join(".credentials.json"), claude_sign_in("private-token", expires)).unwrap();
+            let (messages, _) = logged_events(&dir.join(expires.to_string()), || clean_conversation(&p.root, &tid).unwrap());
+            let left: Vec<_> = fs::read_dir(&run).map(|d| d.map(|e| e.unwrap().file_name()).collect()).unwrap_or_default();
+            assert_eq!(left, if kept { vec![".credentials.json"] } else { vec![] });
+            assert_eq!(messages, [format!("private Claude Code sign-in found, {}newer than the human's", if kept { "" } else { "not " })]);
+        }
+    });
 }
 

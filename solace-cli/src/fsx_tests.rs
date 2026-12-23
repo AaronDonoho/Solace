@@ -98,3 +98,17 @@ fn overlapping_replacements_leave_one_whole_file() {
     assert!(left.iter().all(|b| *b == left[0]) && left.len() == 1000 * (left[0] - b'a' + 1) as usize);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 }
+
+#[test]
+fn the_deepest_mount_names_the_file_system() {
+    let mounts = "1 0 8:1 / / rw,relatime - ext4 /dev/sda rw\n\
+        2 1 0:7 / /mnt/c rw shared:1 - 9p C:\\134 rw\n\
+        3 1 0:8 / /mnt/my\\040drive rw - cifs //host/share rw\n\
+        4 1 0:9 / /mnt/c rw - drvfs C: rw\n";
+    let at = |path: &str| file_system_in(mounts, Path::new(path));
+    assert_eq!(at("/home/a").as_deref(), Some("ext4"));
+    assert_eq!(at("/mnt/c/work").as_deref(), Some("drvfs"));
+    assert_eq!(at("/mnt/cd").as_deref(), Some("ext4"));
+    assert_eq!(at("/mnt/my drive/work").as_deref(), Some("cifs"));
+    assert_eq!(file_system_in("", Path::new("/home/a")), None);
+}

@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nThe Solace tool that an agent works through can stop in the middle of a run because its input had nothing to read at that moment. Agents have no other way to reach the project, so the rest of the run probably can't do its work.\n\n## Evidence\n- 1 error from `mcp.mcp`: reading the input failed with \"Resource temporarily unavailable\" (system error 11). No Solace error code.\n- 2026-12-18T19:52:39Z, version 0.2.11, in an investigate run with Claude Code in another workspace, 27 seconds after the run started.\n- It has been seen only once. It is reported because the cause is still in the code and it costs the agent its only tool.\n\n## Confirmed in the code\n- `mcp.serve` reads its input line by line and returns on any read error, which ends the server.\n- System error 11 isn't a broken connection. It means that the input is set not to wait and has no data yet.\n\n## Not known\nWhat set the input not to wait. That setting is shared by every process that holds the same pipe, so the agent program or another process it started may have changed it. The log doesn't show what the agent did afterwards.\n\n## Wanted\n- When there is no data yet, the server waits for more and carries on.\n- A line that had partly arrived is kept, so no command is lost or cut.\n- Waiting doesn't keep the processor busy.\n- Input that has really closed, and other read errors, still end the server as now, with the reason logged.\n\n## Done when\n- A test gives the server an input that reports \"no data yet\" in the middle of a line, then the rest. The command is answered whole. It fails on the old code.\n- A test shows that closed input and a different read error still end the server.",
+  "closedTime": 1797934777,
+  "column": "complete",
+  "createdTime": 1797924739,
+  "dependsOn": [],
+  "feature": "ff5e63eb57d89470",
+  "home": "solace-cli",
+  "id": "878fe2d6fa41a084",
+  "links": [],
+  "milestone": null,
+  "rank": 502.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "mcp: a brief empty read ends the agent's Solace tool"
+}

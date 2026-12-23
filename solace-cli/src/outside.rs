@@ -1144,7 +1144,7 @@ fn record_unexpected_review(s: &Store, hidden: &str, open: &OpenTasks, review: &
     let changes = review_changes(review);
     let tid = review.unexpected_tid.as_deref().expect("an Unexpected Changes task is created before its changes are recorded");
     if !review.unexpected.is_empty() {
-        board::record(s, tid, "outside", &changes.before, &changes.after, None)?;
+        board::record(s, tid, crate::board::reviews::OUTSIDE_RUN, &changes.before, &changes.after, None)?;
     }
     for (rel, bytes) in &review.unreadable_files {
         if let Some(bytes) = bytes {

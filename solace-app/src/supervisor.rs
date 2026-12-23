@@ -70,10 +70,13 @@ pub(crate) fn start(app: AppHandle) {
                 &snapshots,
                 woke,
                 Instant::now(),
-                |root, port| restart(&server, root, port, crate::sidecar::start_server),
+                |root, port, why| restart(&server, root, port, why, crate::sidecar::start_server),
                 |root, port| follow(&app, root, port),
                 |root, port| reload(&app, root, port),
             ) {
+                for error in tick_errors(&done) {
+                    crate::sidecar::report(&root, &error);
+                }
                 for line in done_messages(&root, done) {
                     eprintln!("{line}");
                 }
@@ -100,24 +103,29 @@ fn check(snapshot: &WorkspaceSnapshot) -> Check {
     }
 }
 
+/// Replaces `root`'s server, saying `why` to the old one and handing it to the new one.
 fn restart(
     server: &workspaces::Server,
     root: &Path,
     port: u16,
+    why: &str,
     start: impl FnOnce(&Path, u16) -> Result<(std::process::Child, u16), String>,
 ) -> Result<u16, String> {
     match workspaces::take_workspace_child(server, root) {
-        Ok(child) => crate::sidecar::stop(child),
+        Ok(child) => {
+            if let Some(old) = &child {
+                crate::sidecar::hand_over(root, old, why);
+            }
+            crate::sidecar::stop(child, why)
+        }
         Err(why) => return Err(why.to_string()),
     }
     match start(root, port) {
         Ok((child, port)) => {
-            crate::sidecar::stop(workspaces::set_workspace_server(
-                server,
-                root,
-                Some(child),
-                port,
-            ));
+            crate::sidecar::stop(
+                workspaces::set_workspace_server(server, root, Some(child), port),
+                why,
+            );
             Ok(port)
         }
         Err(e) => {
@@ -288,7 +296,7 @@ fn tick_one(
     snapshot: &WorkspaceSnapshot,
     woke: bool,
     now: Instant,
-    restart: impl FnOnce(&Path, u16) -> Result<u16, String>,
+    restart: impl FnOnce(&Path, u16, &str) -> Result<u16, String>,
     follow: impl FnOnce(&Path, u16) -> Result<(), String>,
     reload: impl FnOnce(&Path, u16) -> Result<(), String>,
 ) -> Done {
@@ -307,7 +315,7 @@ fn tick_one(
             },
             Err(e) => Done::ReloadFailed(e),
         },
-        Action::Restart => match restart(&snapshot.root, snapshot.port) {
+        Action::Restart => match restart(&snapshot.root, snapshot.port, &reason) {
             Ok(port) => {
                 tracked.retry_at = None;
                 let follow_error = follow(&snapshot.root, port).err();
@@ -327,9 +335,11 @@ fn tick_one(
 
 fn why(check: Check, misses: u32) -> String {
     match check {
-        Check::Exited(status) => format!("it exited ({status})"),
-        Check::Missing => "it was missing".to_string(),
-        Check::Unanswered => format!("no answer after {misses} checks"),
+        Check::Exited(status) => format!("the app replaced it after it exited ({status})"),
+        Check::Missing => "the app replaced it when it was missing".to_string(),
+        Check::Unanswered => {
+            format!("the app replaced it after no healthy answer in {misses} checks")
+        }
         other => format!("{other:?}"),
     }
 }
@@ -381,8 +391,8 @@ fn an_exited_server_is_replaced_and_followed() {
         &exited,
         false,
         Instant::now(),
-        |root, port| {
-            restart(&server, root, port, |_, _| {
+        |root, port, why| {
+            restart(&server, root, port, why, |_, _| {
                 let child = std::process::Command::new("sleep")
                     .arg("30")
                     .spawn()
@@ -435,7 +445,7 @@ fn a_failed_restart_waits_between_tries() {
         &exited,
         false,
         now,
-        |_, _| {
+        |_, _, _| {
             attempts.set(attempts.get() + 1);
             Err("no server".to_string())
         },
@@ -449,7 +459,7 @@ fn a_failed_restart_waits_between_tries() {
         &exited,
         false,
         now + Duration::from_secs(1),
-        |_, _| {
+        |_, _, _| {
             attempts.set(attempts.get() + 1);
             Err("no server".to_string())
         },
@@ -463,7 +473,7 @@ fn a_failed_restart_waits_between_tries() {
         &exited,
         false,
         now + RETRY_AFTER + Duration::from_secs(1),
-        |_, _| {
+        |_, _, _| {
             attempts.set(attempts.get() + 1);
             Ok(3030)
         },
@@ -509,7 +519,7 @@ fn a_busy_server_on_a_wake_is_reported() {
         &busy,
         true,
         Instant::now(),
-        |_, _| Ok(0),
+        |_, _, _| Ok(0),
         |_, _| Ok(()),
         |_, _| {
             reloaded = true;
@@ -529,7 +539,7 @@ fn a_failed_follow_after_a_restart_is_reported() {
         &exited,
         false,
         Instant::now(),
-        |_, _| Ok(3031),
+        |_, _, _| Ok(3031),
         |_, _| Err("no window".to_string()),
         |_, _| Ok(()),
     );
@@ -549,7 +559,7 @@ fn tick_all(
     snapshots: &[WorkspaceSnapshot],
     woke: bool,
     now: Instant,
-    mut restart: impl FnMut(&Path, u16) -> Result<u16, String>,
+    mut restart: impl FnMut(&Path, u16, &str) -> Result<u16, String>,
     mut follow: impl FnMut(&Path, u16) -> Result<(), String>,
     mut reload: impl FnMut(&Path, u16) -> Result<(), String>,
 ) -> Vec<(PathBuf, Done)> {
@@ -561,7 +571,7 @@ fn tick_all(
             snapshot,
             woke,
             now,
-            |root, port| restart(root, port),
+            |root, port, why| restart(root, port, why),
             |root, port| follow(root, port),
             |root, port| reload(root, port),
         );
@@ -609,19 +619,28 @@ fn a_tick_covers_every_workspace() {
         child: ChildState::Exited(exit_status()),
     };
     let mut started = vec![];
+    let mut reasons = vec![];
     let done = tick_all(
         &mut HashMap::new(),
         &[a, b],
         false,
         Instant::now(),
-        |root, port| {
+        |root, port, why| {
             started.push((root.to_path_buf(), port));
+            reasons.push(why.to_string());
             Ok(4040)
         },
         |_, _| Ok(()),
         |_, _| Ok(()),
     );
     assert_eq!(started, [(PathBuf::from("/work/b"), 3031)]);
+    assert_eq!(
+        reasons,
+        [format!(
+            "the app replaced it after it exited ({})",
+            exit_status()
+        )]
+    );
     assert_eq!(done.len(), 2);
     assert_eq!(done[0], (PathBuf::from("/work/a"), Done::Left));
     match &done[1] {
@@ -689,4 +708,39 @@ fn a_tick_reports_what_it_did() {
         done_messages(root, Done::RestartFailed("gone".into())),
         vec![format!("restarting {at}: gone")]
     );
+}
+
+/// The errors a tick met, for its workspace's log.
+fn tick_errors(done: &Done) -> Vec<String> {
+    match done {
+        Done::ReloadFailed(e) => vec![format!("reloading the board after a wake: {e}")],
+        Done::RestartFailed(e) => vec![format!("replacing the server: {e}")],
+        Done::Restarted {
+            follow_error: Some(e),
+            ..
+        } => vec![format!("showing the board after a restart: {e}")],
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn a_ticks_errors_go_to_the_log() {
+    assert_eq!(
+        tick_errors(&Done::RestartFailed("no solace".into())),
+        ["replacing the server: no solace"]
+    );
+    assert_eq!(
+        tick_errors(&Done::ReloadFailed("gone".into())),
+        ["reloading the board after a wake: gone"]
+    );
+    let restarted = Done::Restarted {
+        port: 3030,
+        why: "x".into(),
+        follow_error: Some("no window".into()),
+    };
+    assert_eq!(
+        tick_errors(&restarted),
+        ["showing the board after a restart: no window"]
+    );
+    assert!(tick_errors(&Done::Reloaded { busy: true }).is_empty());
 }

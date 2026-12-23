@@ -1,0 +1,21 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nThe failures the human sees most often leave no record that can be searched later. Some end up as a note on one task or conversation. Others are only shown on the page and then gone.\n\n## Wanted\nThe error log (task:eb6e57502e71b7eb) also records:\n\n**Failures**\n- An Investigate, Assign, Review, discussion, Strategy, Design or system review run that couldn't start or ended badly, with the reason. Examples: an expired sign-in, a usage limit, a timeout, an agent that exited without finishing.\n- A message or answer that couldn't be delivered, and a task message that was set aside.\n- An unknown or ended run, with the reason its record couldn't be read.\n- A decision change that was refused or couldn't be applied, with its error code.\n- A request from a page that Solace answered with an error.\n- An error in Solace's own pages, such as a script error or a request that got no reply.\n\n**Key events**, so an entry shows what led up to it\n- A run started and ended, with its kind, agent and model, how long it took and how it ended.\n- Assign, Investigate or Review pressed.\n- A message received, without its text.\n- An agent's automatic retry.\n\nA refusal that works as intended, such as Assign being refused while an Unexpected Changes task is open (E7012), is marked as **refused**, not as an error.\n\n## Risks to handle\n- One failure can pass through several layers. Log it once, where the most is known about it.\n- Pages ask for updates often. Repeated failures are combined, and normal replies aren't logged.\n- An error from a page is untrusted text. Limit its size and how often it's accepted, and take it only from the server's own address, like every other request (D-80).\n- Run failure messages can include an agent's last words, which may quote the project or the human. Log the kind of failure and its code, not those words.\n- A page error must not cause another one when the server can't be reached.\n\n## Where (for the agent)\n- `board::runs.finish`, `board::runs.Watch::fail` and `board::runs.handle_exit` see every failed agent run.\n- `board::server.respond_json`, `board::server.error_json` and the direct `respond` calls in `board::server.serve` send errors to pages.\n- `board::task_model.action` and `claim_projects` refuse an Assign. `tasks::server.flag_set_aside` handles set-aside messages.\n- `decisions.append`, `tasks::strategy.apply_proposal` and `board::settings.apply_settings` apply decision changes. Failures there become \"Not applied: …\" text.\n- I found no global error handler in `solace-cli/frontend`. `src/shell.mjs` is the likely place, since every page loads inside it.\n\n## Not included\n- Any change to what the pages show.\n- Agents' own failed tool calls, which each run's log already keeps.\n\n## Done when\n- Tests cause each failure above through its real route or run and find one entry, with the task or run and the reason.\n- A test shows that a message's text and an agent's last words never reach the log.\n- A test shows that E7012 on Assign is logged as refused.\n- A page script error reaches the log, and a page that can't reach the server doesn't loop.",
+  "closedTime": 1797574543,
+  "column": "complete",
+  "createdTime": 1797528787,
+  "dependsOn": [
+    "eb6e57502e71b7eb"
+  ],
+  "feature": "58abe9225f587932",
+  "home": "solace-cli",
+  "id": "5e641d1c19e50771",
+  "links": [],
+  "milestone": null,
+  "rank": 486.0,
+  "scope": [
+    "solace-cli",
+    "solace-cli/frontend"
+  ],
+  "title": "log: runs, messages, decisions and pages"
+}

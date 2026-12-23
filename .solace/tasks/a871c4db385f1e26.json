@@ -1,0 +1,20 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nThe Knowledgebase guide describes an older System Review page. `knowledgebase.sections` still names a **Past reviews** tab that lists only completed reviews.\n\n## Wanted\nThe guide describes the page as it is after task:a68dfc7ac47b32d8:\n- The tab is called **Reviews** and lists every review with its State (Running, Finished, Failed or Stopped).\n- Clicking a review shows its details beside the list, with links to its finding tasks.\n- The **Run review** tab shows the latest results.\n- The **System Review** menu tab lights up when a review ends while another page is shown.\n\n## Done when\n- A frontend test shows the guide names the **Reviews** tab and no longer says \"Past reviews\".\n- The frontend tests pass.",
+  "closedTime": 1797987165,
+  "column": "cancelled",
+  "createdTime": 1797937132,
+  "dependsOn": [
+    "a68dfc7ac47b32d8"
+  ],
+  "feature": "21d501a74aec4f44",
+  "home": "solace-cli/frontend",
+  "id": "a871c4db385f1e26",
+  "links": [],
+  "milestone": null,
+  "rank": 29.0,
+  "scope": [
+    "solace-cli/frontend"
+  ],
+  "title": "guide: System Review text matches the page"
+}

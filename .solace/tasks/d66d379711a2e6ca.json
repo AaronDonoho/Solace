@@ -1,0 +1,18 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nAn Error Logs review can file a problem that was already fixed.\n\n- It checks only open tasks for duplicates, so it doesn't know about a task that was completed or canceled.\n- Entries from before a fix stay in the log until newer ones push them out.\n- It is told to treat a problem last seen in an older Solace version as possibly fixed. That doesn't help when the fix was built without a new version number.\n\nFound by reading the code. It hasn't been seen happening.\n\n## Wanted\n- The review can also see this workspace's closed tasks that may be about the same problem, and when each was closed.\n- **No entries since the task was completed:** the problem isn't filed again.\n- **Entries after the task was completed:** the problem may be filed again. The finding names the earlier task and says the problem was seen after it was completed. It doesn't claim the fix failed, because the fixed build may not have been running yet.\n- **The task was canceled:** the problem isn't filed again just because old entries are still there. If it has happened since, the finding names the canceled task.\n- Open tasks still prevent duplicates, as now.\n\n## Risks to handle\n- A project can have hundreds of closed tasks. Keep the list short enough to read, and say how to read on.\n- A task's closing time isn't when the fixed build started running. Entries between the two are from the old build.\n- Archived tasks may matter too. Check whether the list includes them.\n- Another workspace's tasks must stay hidden, as now.\n\n## Where (for the agent)\n- `log_review.open_tasks` drops tasks in a final column and those of canceled features. `log_review.list_tasks` shows number, id, column, title and, when asked, the body.\n- `log_review.INSTRUCTIONS` tells the review how to treat duplicates and older versions.\n- Task records have `closedTime` in seconds. Log entries have `time` as RFC 3339 text, so show both in a form the agent can compare.\n- Entries carry `server`, the ID of the server start. The `server started` events could help tell which entries came after a restart.\n\nCursory suggestion only: list closed tasks separately from open ones, newest first, limited to those closed since the oldest entry still in the log.\n\n## Not included\n- Any change to the System Review page.\n- Marking log entries as fixed, or deleting them.\n\n## Done when\n- A test shows that the review can list a completed and a canceled task with their closing times, and that open tasks are still listed. It fails on the old code.\n- A test shows that a long list of closed tasks comes in parts and says how to read on.\n- A test shows that the review's instructions cover each case above.\n- By hand: complete a task filed by an Error Logs review, then run the review again with no new entries for that problem. It isn't filed again.",
+  "closedTime": 1797593806,
+  "column": "complete",
+  "createdTime": 1797577789,
+  "dependsOn": [],
+  "feature": "58abe9225f587932",
+  "home": "solace-cli",
+  "id": "d66d379711a2e6ca",
+  "links": [],
+  "milestone": null,
+  "rank": 490.0,
+  "scope": [
+    "solace-cli"
+  ],
+  "title": "sysreview: don't report problems already fixed"
+}

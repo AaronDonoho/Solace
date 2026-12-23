@@ -166,3 +166,24 @@ fn an_edit_of_an_old_layout_record_keeps_its_attribution() {
     assert!(!lines.contains(&"(Side note.)"), "{}", all[0].text);
     assert_eq!(lines.iter().filter(|l| **l == "New.").count(), 1, "{}", all[0].text);
 }
+
+/// An edit's proposal names its record and holds the current title and
+/// wording, without the lines Solace wrote, wherever the attribution is; a new
+/// decision's holds neither.
+#[test]
+fn a_decision_edit_carries_the_records_number_title_and_wording() {
+    let root = crate::testing::Scratch::new();
+    super::ensure(&root).unwrap();
+    let propose = |text: &str| crate::tasks::strategy::proposal(&root, "r1", "decision", None, text).unwrap()["proposal"].clone();
+    for record in [
+        "## D-1 One\n(human, board task \"A\", 2026-11-18)\nChanged by (human, board task \"B\", 2026-11-19)\nDo it.\nWhy: x.\n",
+        "## D-1 One\nDo it.\nWhy: x.\n(human, board task abc, 2026-11-18)\n",
+    ] {
+        std::fs::write(super::file(&root), format!("# Decisions\n\n{record}")).unwrap();
+        let p = propose("## D-1 Better\nDo more.\nWhy: y.");
+        assert_eq!(p["id"], "D-1");
+        assert_eq!(p["before"], serde_json::json!({"title": "One", "body": "Do it.\nWhy: x."}));
+    }
+    let p = propose("## Two\nDo it.\nWhy: x.");
+    assert!(p.get("id").is_none() && p.get("before").is_none(), "{p}");
+}

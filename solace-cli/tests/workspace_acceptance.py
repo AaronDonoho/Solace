@@ -570,6 +570,7 @@ class Root(unittest.TestCase):
         self.assertIn('roleModels', self.next_event(events)[1])
         self.assertEqual(self.next_event(events)[1], {'strategyRuns': []})
         self.assertEqual(self.next_event(events)[1], {'designRuns': []})
+        self.assertEqual(self.next_event(events)[1], {'systemReviews': []})
         self.assertEqual(self.next_event(events)[1], {'designs': []})
         # D-129: the tasks with no project follow the runs, marked.
         self.assertEqual(self.next_event(events)[1], {'noProject': True, 'tasks': []})
@@ -921,7 +922,7 @@ class Root(unittest.TestCase):
             ident, data = self.next_event(events)
             if ident == 'ready': break
             # D-87: the root's records come with the snapshot, with no project to name.
-            if 'milestones' in data or 'features' in data or 'vision' in data or 'personas' in data or 'roleModels' in data or 'strategyRuns' in data or 'designRuns' in data or 'designs' in data or data.get('noProject'): continue
+            if 'milestones' in data or 'features' in data or 'vision' in data or 'personas' in data or 'roleModels' in data or 'strategyRuns' in data or 'designRuns' in data or 'systemReviews' in data or 'designs' in data or data.get('noProject'): continue
             projects.add(data['project'])
         self.assertEqual(projects, {'.', 'frontend'})
         # The root project's agents can't reach into the project below it, only read it.

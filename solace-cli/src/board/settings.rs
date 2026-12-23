@@ -103,7 +103,7 @@ pub(crate) fn apply_settings(root: &Path, title: &str, q: &mut Value) -> Result<
     let proposed = q["settings"]["proposed"].as_str().unwrap();
     if current != q["settings"]["base"] || (file == "solace.toml" && lockdown::parse_settings(proposed).and_then(|v| workflow(&v)).is_err())
     {
-        q["answer"] = json!(format!("Not applied: {file} changed since the proposal; read it and propose again"));
+        q["answer"] = json!(format!("Not applied: {file} {FILE_CHANGED}"));
         return Ok(());
     }
     // A Cargo.toml dependency change needs a fetch outside the sandbox, and a
@@ -224,3 +224,6 @@ pub(crate) fn approve_task(root: &Path, tid: &str, q: &mut Value) -> Option<Stri
         }
     }
 }
+
+/// Why a settings change isn't applied over a file that differs from the one it was proposed for.
+pub(crate) const FILE_CHANGED: &str = "changed since the proposal; read it and propose again";

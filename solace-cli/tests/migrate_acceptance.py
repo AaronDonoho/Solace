@@ -47,6 +47,9 @@ class Migrate(unittest.TestCase):
         self.parent = Path(self.tmp.name)
         self.repo = self.parent/'repo'
         self.copy = self.parent/'solace-migration'
+        # The config sits outside the repo and its copy, so the error log beside it stays out of their snapshots.
+        self.config = self.parent/'system.toml'
+        self.env = {**os.environ, 'SOLACE_CONFIG': str(self.config)}
         app = self.repo/'app'
         (app/'src').mkdir(parents=True)
         # Extra blank lines and no final newline: Solace lays it out differently.
@@ -79,7 +82,7 @@ class Migrate(unittest.TestCase):
             s.stdout.close(); s.stderr.close()
         self.tmp.cleanup()
     def cli(self, *args, cwd=None, input=None, ok=True):
-        p = subprocess.run([BIN, *args], cwd=cwd or self.repo, input=input, text=True, capture_output=True)
+        p = subprocess.run([BIN, *args], cwd=cwd or self.repo, env=self.env, input=input, text=True, capture_output=True)
         if ok is not None: self.assertEqual(p.returncode == 0, ok, p.stdout + p.stderr)
         return p.stdout + p.stderr
     def migrate(self, *args):
@@ -272,7 +275,7 @@ class Migrate(unittest.TestCase):
         self.assertEqual(snapshot(self.repo), before)
 
     def fail_after(self, point, *args, cwd):
-        env = dict(os.environ, SOLACE_MIGRATE_FAIL_AFTER=point)
+        env = {**self.env, 'SOLACE_MIGRATE_FAIL_AFTER': point}
         p = subprocess.run([BIN, 'migrate', *args, '--yes'], cwd=cwd, env=env, text=True, capture_output=True)
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
 
@@ -295,6 +298,8 @@ class Migrate(unittest.TestCase):
         self.assertEqual(snapshot(pre), before)
         self.cli('migrate', '--undo', '--yes')
         self.assertEqual(snapshot(self.repo), before)
+        crashes = [json.loads(line)['message'] for line in (self.config.parent/'log/error.jsonl').read_text().splitlines()]
+        self.assertEqual(crashes, [f'SOLACE_MIGRATE_FAIL_AFTER={point}' for point in ['adopt:1', 'adopt:2', 'undo:1']])
 
     def test_git_refreshing_its_index_doesnt_block_adoption(self):
         shutil.rmtree(self.repo/'.git')
@@ -322,9 +327,7 @@ class Migrate(unittest.TestCase):
         with open(self.parent/'.solace-migration.lock', 'w') as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             self.assertIn('another migration step is running', self.cli('migrate', '--abandon', '--yes', ok=False))
-        server = subprocess.Popen([BIN, 'serve', '--port', '0'], cwd=self.copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.servers.append(server)
-        self.assertIn('listening', server.stdout.readline())
+        self.serve(self.copy)
         out = self.cli('migrate', '--adopt', '--yes', ok=False)
         self.assertIn('use the board', out)
         self.assertTrue(self.copy.exists())
@@ -399,7 +402,7 @@ class Migrate(unittest.TestCase):
         self.assertFalse(self.copy.exists())
 
     def serve(self, cwd):
-        server = subprocess.Popen([BIN, 'serve', '--port', '0'], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        server = subprocess.Popen([BIN, 'serve', '--port', '0'], cwd=cwd, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.servers.append(server)
         line = server.stdout.readline()
         self.assertIn('listening', line, line or server.stderr.read())

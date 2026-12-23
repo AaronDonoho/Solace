@@ -941,6 +941,8 @@ fn program_status_reads_its_command() {
         update: None,
         discover: || Vec::new(),
         gone: |_| false,
+        usage: |_| Vec::new(),
+        ask_usage: None,
     };
     assert_eq!(agents::program_status(&kind("sh", &[])), None);
     assert_eq!(agents::program_status(&kind("solace-no-such-status-command", &["status"])), None);

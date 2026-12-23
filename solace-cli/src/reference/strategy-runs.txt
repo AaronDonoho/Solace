@@ -48,6 +48,10 @@ command not listed here is refused.
                                 text
   strategy vision               propose a new vision, its text in `text`; waits
                                 the same way
+  strategy decision             propose one decision, the entry in `text`: a
+                                `## <title>` line, what was decided, and a
+                                `Why:` line, or `## D-<n> <title>` to change
+                                that record; waits the same way
   design list                   the workspace's designs, each with its id,
                                 title and tab, and any file that is not a
                                 valid design

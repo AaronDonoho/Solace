@@ -1,0 +1,31 @@
+{
+  "archivedTime": null,
+  "body": "## Goal\nThe human is about to open a PR and wants every test run on the final 0.2.13 code. This task only runs tests and reports. It changes no code.\n\n## Wanted\n1. `test --all` in every project in this task's scope.\n2. The declared test commands, which `test --all` may not run:\n\n| Project | Commands |\n|---|---|\n| `solace-cli` | `rust-acceptance`, `page_load`, `spacing_parity`, `setup_parity`, `draft_flow` |\n| `solace-cli/components`, `solace-cli/frontend`, `solace-cli/settings`, `solace-cli/board`, `solace-cli/delivery`, `solace-cli/design`, `solace-cli/strategy` | `js_tests` |\n| `solace-cli/contracts` | `contracts-tests` |\n| `solace-cli/migration` | `migration-tests`, `migration-browser` |\n\n3. A report the human can act on: one line per project with passed and failed counts, then a plain answer to \"is it ready for the PR?\".\n\n## If something fails\n- Run the failing test again on its own, then its suite once more, and say whether it fails every time or only sometimes. A test that passes on the second try is still reported.\n- Don't fix it here. Propose a task for each separate cause, unless an open task already covers it.\n- A suite that can't run, for example because a tool is missing, is reported as **not run**, never as passed.\n\n## Already known to fail at random\n- `tests.a_gleam_probe_stops_the_programs_it_detached` (`solace-cli`): its 3-second limit is too short on a busy computer. See note 2 of task:c7f0a10a2cb5e059.\n- `test_opening_a_cloned_rust_project_fetches_again` (`rust-acceptance`): see task:7a68055aeeb9c53a.\n\n## Not included\n- Fixing failures.\n- Rebuilding or changing the version.\n- `layout_audit`, which takes measurements and screenshots, and the Python tests in `bench`, which have no declared command.\n- Checks only a person can do in the app window.\n\n## Done when\n- Every suite above has a result: passed, failed or not run, with the reason.\n- No project file is changed by this task.",
+  "closedTime": 1798005370,
+  "column": "complete",
+  "createdTime": 1797998907,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-cli",
+  "id": "b5d7ba97c2f51383",
+  "links": [],
+  "milestone": null,
+  "rank": 511.0,
+  "scope": [
+    "bench/visualizer",
+    "bench/visualizer/frontend",
+    "solace-app",
+    "solace-cli",
+    "solace-cli/board",
+    "solace-cli/components",
+    "solace-cli/contracts",
+    "solace-cli/delivery",
+    "solace-cli/design",
+    "solace-cli/frontend",
+    "solace-cli/migration",
+    "solace-cli/settings",
+    "solace-cli/strategy",
+    "solace-cli/sysreview"
+  ],
+  "title": "tests: full run on 0.2.13"
+}

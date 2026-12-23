@@ -1,0 +1,20 @@
+{
+  "archivedTime": null,
+  "body": "Minor, non-blocking findings from reviews, one note each, filed when the reviewed task was completed.",
+  "closedTime": null,
+  "column": "planning",
+  "createdTime": 1797529989,
+  "dependsOn": [],
+  "feature": "58abe9225f587932",
+  "home": "solace-cli",
+  "id": "e2e6a4ab47b86e20",
+  "links": [],
+  "milestone": null,
+  "rank": 487.0,
+  "scope": [
+    "solace-cli",
+    "solace-cli/components"
+  ],
+  "techDebt": true,
+  "title": "Error log and recurring problems: Tech Debt"
+}

@@ -946,9 +946,10 @@ pub(crate) fn tech_debt(top: &Path, t: &Value) -> Result<Option<(Value, usize, u
                     .is_ok_and(|w| crate::board::task_model::column(&w, o)["final"] != true)
             };
             let unstarted = |o: &Value| {
-                !o["runs"]
-                    .as_array()
-                    .is_some_and(|runs| runs.iter().any(|r| matches!(r["kind"].as_str(), Some("investigate" | "work" | "review"))))
+                crate::board::task_model::refuse_damaged(o).is_ok()
+                    && !o["runs"]
+                        .as_array()
+                        .is_some_and(|runs| runs.iter().any(|r| matches!(r["kind"].as_str(), Some("investigate" | "work" | "review"))))
             };
             let found = all_tasks(top)?
                 .into_iter()
@@ -977,20 +978,23 @@ pub(crate) fn settle_final(top: &Path, tid: &str) -> Result<(), Failure> {
     // at its home would create a store there.
     let t = task_at_home(top, tid)?;
     if t["noProject"] == true {
+        crate::board::task_usage::measure(top, None, &t);
         return Ok(());
     }
     let home = scope::path(top, t["home"].as_str().unwrap_or("."));
     let _held = guard(&home, vec!["tasks", tid, "settle"], &json!({}))?;
     let t = task(&home, tid)?;
     if crate::board::task_model::column(&flow(&home)?, &t)["final"] == true {
-        settle(&open(&home)?, &t)?;
+        let s = open(&home)?;
+        crate::board::task_usage::measure(&home, Some(&s), &t);
+        settle(&s, &t)?;
     }
     Ok(())
 }
 
-/// Settles every task already in a final column that still has undo records or
-/// whose deferred settle failed, which a stop, a crash, or a failed flush leaves
-/// behind.
+/// Settles every task already in a final column that still has undo records,
+/// is missing from the usage record or whose deferred settle failed, which a
+/// stop, a crash, or a failed flush leaves behind.
 pub(crate) fn resettle(top: &Path) {
     for t in all_tasks(top).unwrap_or_default() {
         let (Some(tid), Some(home)) = (t["id"].as_str(), t["home"].as_str()) else { continue };
@@ -1010,7 +1014,7 @@ pub(crate) fn resettle(top: &Path) {
                     || lockdown::pending_for(&st.root, tid)
             })
         });
-        if left || marked {
+        if left || marked || crate::board::task_usage::unrecorded(&t) {
             tasks::settle_later(top, tid.to_string());
         }
     }
@@ -1298,7 +1302,7 @@ pub fn record_layout(s: &Store, tid: &str, before: &Value, after: &Value, keys: 
     Ok(())
 }
 
-const LAYOUT_RUN: &str = "layout";
+pub(super) const LAYOUT_RUN: &str = "layout";
 
 /// Gives rows that share a place after a restore distinct `ord`s, in their current order.
 fn renumber_duplicate_orders(s: &Store, modules: &HashSet<String>) -> Result<(), Failure> {
@@ -1639,7 +1643,7 @@ pub(crate) fn before_of(s: &Store, tid: &str) -> Result<Vec<(String, Value)>, Fa
     rows.query_map([tid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .map(|r| {
             let (key, data) = r?;
-            Ok((key, serde_json::from_str(&data).map_err(|e| Failure(e.to_string(), 1))?))
+            Ok((key, serde_json::from_str(&data)?))
         })
         .collect()
 }
@@ -1670,3 +1674,6 @@ pub(crate) fn notes_text(t: &Value) -> String {
     }
     out
 }
+
+/// The run named for a change made outside Solace while no run was open.
+pub(crate) const OUTSIDE_RUN: &str = "outside";

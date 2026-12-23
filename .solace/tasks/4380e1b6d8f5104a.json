@@ -1,0 +1,24 @@
+{
+  "archivedTime": null,
+  "body": "## Goal\nA person can read how they use Solace and choose to share it, for example by pasting it into an email.\n\n## Wanted\n- **Settings** shows a usage summary as plain, readable text: parts used and not used, failed and repeated runs, patterns in talking to agents, signs of being stuck, and tokens used.\n- **Tokens:** for a typical run of each kind, the input, the share of it read from cache, and the output, with the number of runs behind the figures. Runs on different models or Solace versions aren't mixed into one figure, so a change such as a smarter context load can be compared before and after.\n- The person sees the whole text that would be shared, and can copy it in one step. What is copied is exactly what is shown.\n- The summary says which period it covers, the Solace version and the operating system.\n- It is short enough to paste into an email.\n- It says that Solace sends nothing itself.\n\nIt follows D-266 point 10: no message text, code, file paths, or names of projects, tasks or people.\n\n## Ask the human\n- Where in Settings it goes, and the wording of its labels.\n- Which period it covers. Assumed: the last 30 days. A before-and-after comparison needs runs from both sides of the change in that period.\n\n## Risks to handle\n- With little or nothing recorded yet, it says so instead of showing a page of zeros.\n- Runs whose tokens are unknown are left out of the token figures, and the summary says how many there were.\n- If the text can't be copied, the person is told and can still select it by hand.\n\n## Where (for the agent)\n- `solace_task.copy_reference` (solace-cli/components) already puts text on the clipboard and reports whether it worked.\n- task:ac18bba9498f77e3 makes the record this reads.\n\n## Not included\n- Saving it as a file, opening an email program, or sending it.\n- Sharing conversations.\n- Charts, or turning tokens into money.\n\n## Done when\n- Tests show that the summary matches a known record, and that the copied text is the text shown.\n- A test with runs from two Solace versions and two models shows their token figures apart.\n- A test records use in a project and a task with distinctive names, and finds neither name in the summary.\n- A test covers an empty record.\n- By hand: copy the summary and paste it into an email. It reads clearly without explanation.",
+  "closedTime": 1797977807,
+  "column": "complete",
+  "createdTime": 1797925832,
+  "dependsOn": [
+    "ac18bba9498f77e3",
+    "a92e813fb47adba8"
+  ],
+  "feature": "bf3d7b35b48ffe99",
+  "home": "solace-cli",
+  "id": "4380e1b6d8f5104a",
+  "links": [],
+  "milestone": null,
+  "rank": 506.0,
+  "scope": [
+    "solace-cli",
+    "solace-cli/components",
+    "solace-cli/frontend",
+    "solace-cli/settings"
+  ],
+  "title": "usage: summary to copy in Settings"
+}

@@ -1,0 +1,19 @@
+{
+  "archivedTime": null,
+  "body": "Minor, non-blocking findings from reviews, one note each, filed when the reviewed task was completed.",
+  "closedTime": null,
+  "column": "planning",
+  "createdTime": 1797987099,
+  "dependsOn": [],
+  "feature": null,
+  "home": ".",
+  "id": "8cf7270a82d6f73f",
+  "links": [],
+  "milestone": null,
+  "rank": 402.0,
+  "scope": [
+    "."
+  ],
+  "techDebt": true,
+  "title": "decisions: record system reviews and summaries"
+}

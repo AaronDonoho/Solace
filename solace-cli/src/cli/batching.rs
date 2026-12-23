@@ -1,13 +1,12 @@
 use std::any::Any;
 use std::path::Path;
-use crate::failure::{Failure, Out};
+use crate::failure::Out;
 use super::{HELD, PROJECT_ONLY, READ_HINT, READS, STOPS};
 #[cfg(test)]
 #[path = "batching_tests.rs"]
 mod tests;
 use crate::lockdown::settings::settings_file;
 use crate::board::runs::context;
-
 /// A command's words without `--project <folder>`, which may stand anywhere on the line.
 pub(crate) fn verb_words(words: &[String]) -> Vec<&str> {
     let mut w: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -107,8 +106,11 @@ pub(crate) fn batch(commands: &[&str], budget: usize, run: &mut dyn FnMut(&[Stri
             Ok(o) => {
                 add_reply(&mut out, &mut remembered, remember, &o);
             }
-            Err(Failure(msg, _)) => {
-                add_reply(&mut out, &mut remembered, remember, &msg);
+            Err(e) => {
+                if e.1 == crate::failure::FAULT {
+                    crate::error_log::command_fault("cli::batching.batch", &verb, &e);
+                }
+                add_reply(&mut out, &mut remembered, remember, &e.0);
                 failed.push(failed_copy(command, commands, at));
                 stopped = words.first().is_some_and(|w| STOPS.contains(&w.as_str()));
             }

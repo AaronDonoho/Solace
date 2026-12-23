@@ -1,0 +1,10 @@
+{
+  "body": "Solace records its own errors, so the causes of repeated failures can be found and fixed. Today most of them are only printed and then lost.\n\n### Problems behind this\n- \"The Solace server restarted while an agent was working\" ends a conversation, with no reason given.\n- \"Unknown strategy run\" ends a conversation after a single failed read of its saved record.\n- Decision changes proposed from the Strategy page are always refused.\n- Investigate, Assign and Review runs fail often, and the reasons aren't collected anywhere.\n\n### What it covers\n1. Fix the decision proposals.\n2. Keep a conversation going after a failed read.\n3. Keep Strategy and Design conversations open after a server restart, with one automatic retry.\n4. An error log built in-house, with no logging library.\n5. The reason each server stopped.\n6. Logging around runs, Assign, messages, decision changes and Solace's own pages.\n7. A System Review kind, **Error Logs**, that finds recurring problems and files them as tasks. It also recommends more logging where the log can't explain a problem.\n\n### Settled with the human\n- One log per computer. Every entry names its workspace. A review reads only its own workspace's entries, unless a setting for that project lets it read them all.\n- The log holds errors Solace hits while working on a project. Errors from the software being built are a later piece of work.\n- The log stays on the computer and is never sent anywhere.\n\n### Not included\nA page for browsing the log, sending logs anywhere, and automatic fixes.",
+  "colorSlot": 41,
+  "id": "58abe9225f587932",
+  "milestone": null,
+  "rank": 24.0,
+  "startTime": 1797528623,
+  "state": "active",
+  "title": "Error log and recurring problems"
+}

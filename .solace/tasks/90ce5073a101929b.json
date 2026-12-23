@@ -1,0 +1,19 @@
+{
+  "archivedTime": null,
+  "body": "## Problem\nTwo declared test commands could not run in the full 0.2.13 test run, because an investigation may only run commands marked `allowed_in_reviews = true`: `js_tests` in `solace-cli/settings` and `migration-browser` in `solace-cli/migration`. Their results on 0.2.13 are unknown.\n\n## Wanted\n- Run both on the current code and report passed and failed counts.\n- Check that neither changes project files, then mark each one that doesn't `allowed_in_reviews = true` in its project's `solace.toml`, as the other projects' test commands are.\n- Propose a separate task for any failure; don't fix it here.\n\n## Done when\n- The summary gives a result for both commands.\n- An investigation or review can run each command marked.",
+  "closedTime": null,
+  "column": "planning",
+  "createdTime": 1798001488,
+  "dependsOn": [],
+  "feature": null,
+  "home": "solace-cli/settings",
+  "id": "90ce5073a101929b",
+  "links": [],
+  "milestone": null,
+  "rank": 278.0,
+  "scope": [
+    "solace-cli/migration",
+    "solace-cli/settings"
+  ],
+  "title": "Run the settings and migration browser tests, and let read-only runs use them"
+}

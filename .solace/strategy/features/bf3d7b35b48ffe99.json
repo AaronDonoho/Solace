@@ -1,0 +1,10 @@
+{
+  "body": "Shows how people use Solace and where they get stuck, so it can be improved as it goes. Today the log records agent runs, some buttons pressed and messages received, but not which pages or features are used, and nothing sums it up.\n\n### What it answers\n1. Which parts of Solace are used, and which aren't?\n2. Where do people get stuck?\n3. Which runs fail or are repeated?\n4. What patterns show in how people talk to agents, such as how many messages a task takes and how often agents have to ask?\n\n### What it covers\n1. Recording use on each computer.\n2. A readable summary in **Settings** that a person can copy and send themselves.\n3. A System Review kind, **Usage**, that suggests improvements.\n\n### Settled with the human\n- People choose to share. They read the whole summary, copy it and send it themselves. Solace never sends it (D-266 points 9 and 10).\n- Only patterns of conversations are recorded, never their text.\n- The summary is found in Settings.\n\n### Not included\n- Sharing conversations a person picks. It can be added later, if the patterns show where it would help.\n- Saving the summary as a file, sending it automatically, or collecting summaries in one place.",
+  "colorSlot": 43,
+  "id": "bf3d7b35b48ffe99",
+  "milestone": null,
+  "rank": 26.0,
+  "startTime": 1797987207,
+  "state": "complete",
+  "title": "Usage summary"
+}

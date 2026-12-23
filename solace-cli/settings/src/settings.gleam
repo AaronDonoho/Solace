@@ -18,6 +18,7 @@ import lustre/element/html
 import lustre/event
 import skill_writes
 import solace_task
+import usage_summary
 
 /// Registers the element on its own, for `index.html`.
 pub fn main() -> Nil {
@@ -73,6 +74,8 @@ pub type Model {
     font_size: Int,
     /// The version of the Solace program running this page.
     version: String,
+    /// The Usage tab's summary and choices.
+    usage: usage_summary.Model,
     /// How agents address the human, how much they write, and how readily they ask.
     behavior: Behavior,
     /// The saved choices while a change is in flight, so a refusal can restore them.
@@ -129,6 +132,8 @@ pub type Msg {
   LanguagesLoaded(String)
   /// The running program's version, or why it refused.
   AboutLoaded(String)
+  /// News of the Usage tab.
+  UsageMsg(usage_summary.Msg)
   /// The server's agent behavior choices, or why it refused a change.
   BehaviorLoaded(String)
   /// The server's roles, or why it refused.
@@ -181,11 +186,13 @@ pub fn init(_flags: Nil) -> #(Model, Effect(Msg)) {
 pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
   case msg {
     Select(tab) if tab == model.tab -> #(model, effect.none())
-    Select(tab) -> #(
-      Model(..model, tab:),
-      event.emit("tab", json.string(tab_name(tab))),
-    )
-    TabShown(tab) -> #(Model(..model, tab:), effect.none())
+    Select(tab) -> {
+      let #(shown, asked) = show_tab(model, tab)
+      let chosen = event.emit("tab", json.string(tab_name(tab)))
+      #(shown, effect.batch([chosen, asked]))
+    }
+    TabShown(tab) -> show_tab(model, tab)
+    UsageMsg(msg) -> with_usage(model, usage_summary.update(model.usage, msg))
     SetDark(dark) -> #(
       Model(..model, dark:),
       effect.from(fn(_) {
@@ -517,6 +524,7 @@ pub fn view(model: Model) -> Element(Msg) {
           ]
           Languages -> [languages_section(model)]
           Notifications -> [notifications_section(model)]
+          Usage -> [element.map(usage_summary.view(model.usage), UsageMsg)]
           About -> [about_section(model)]
         },
       )
@@ -554,6 +562,7 @@ pub fn view(model: Model) -> Element(Msg) {
 const view_styles =
   solace_task.control_styles
   <> solace_task.tab_styles
+  <> usage_summary.styles
   <> ":host{display:block;--sheet:#f7f6f0;--paper:#fffefa;--ink:#172226;--soft:#46575a;--line:#94a7a5;--edge:#172226;--hover:#e7eeea;--focus:#174f78;--well:#eceee6}
 .settings{font:15px/1.45 'IBM Plex Sans',system-ui,sans-serif;min-height:calc(100dvh - 56px);box-sizing:border-box;background:var(--sheet);color:var(--ink);--tabs-height:44px;--tab-pad:0 18px}
 .settings>[role=tabpanel]{padding:var(--space-6)}
@@ -660,6 +669,7 @@ pub fn initial(dark: Bool) -> Model {
     attention_sound: load(sound_attention_key) != "0",
     font_size: font_size_from(load(font_size_key)),
     version: "",
+    usage: usage_summary.initial(),
     behavior: default_behavior,
     behavior_before: None,
     behavior_pending: [],
@@ -1470,11 +1480,12 @@ pub type Tab {
   Appearance
   Languages
   Notifications
+  Usage
   About
 }
 
 pub fn tabs() -> List(Tab) {
-  [Agents, Appearance, Languages, Notifications, About]
+  [Agents, Appearance, Languages, Notifications, Usage, About]
 }
 
 pub fn label(tab: Tab) -> String {
@@ -1483,6 +1494,7 @@ pub fn label(tab: Tab) -> String {
     Appearance -> "Appearance"
     Languages -> "Languages"
     Notifications -> "Notifications"
+    Usage -> "Usage"
     About -> "About"
   }
 }
@@ -1494,6 +1506,7 @@ pub fn tab_name(tab: Tab) -> String {
     Appearance -> "appearance"
     Languages -> "languages"
     Notifications -> "notifications"
+    Usage -> "usage"
     About -> "about"
   }
 }
@@ -1943,4 +1956,21 @@ pub fn font_size_section(size: Int) -> Element(Msg) {
       ]),
     ]),
   ])
+}
+
+/// Shows a tab; the Usage tab asks for its summary each time it opens.
+fn show_tab(model: Model, tab: Tab) -> #(Model, Effect(Msg)) {
+  let shown = Model(..model, tab:)
+  case tab {
+    Usage if model.tab != Usage ->
+      with_usage(shown, usage_summary.load(shown.usage))
+    _ -> #(shown, effect.none())
+  }
+}
+
+fn with_usage(
+  model: Model,
+  after: #(usage_summary.Model, Effect(usage_summary.Msg)),
+) -> #(Model, Effect(Msg)) {
+  #(Model(..model, usage: after.0), effect.map(after.1, UsageMsg))
 }

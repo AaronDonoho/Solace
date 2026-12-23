@@ -623,3 +623,20 @@ fn a_review_brief_re_lists_unfixed_tech_debt() {
     assert!(!brief.contains("in the findings or tech debt"), "{brief}");
 }
 
+/// D-269: completing a task files its tech debt anew when the feature's Tech
+/// Debt task is damaged, instead of being refused with it.
+#[test]
+fn tech_debt_skips_a_damaged_task() {
+    let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let top = scope::top(&p.root);
+    let f = tasks::strategy_api(&top, "POST", &["features"], json!({"title":"Search"})).map_err(|e| e.1.0).unwrap();
+    let fid = f["id"].as_str().unwrap();
+    let complete = |id: &str| api(&p.root, "POST", &format!("/tasks/{id}/actions"), json!({"action":"complete"})).unwrap();
+    complete(&reviewed_task(&p.root, "A", fid));
+    let [debt] = debts_of(&top, fid).try_into().unwrap();
+    let local = testing::damage_local_file(&top, debt["id"].as_str().unwrap());
+    complete(&reviewed_task(&p.root, "B", fid));
+    assert_eq!(debts_of(&top, fid).len(), 2);
+    assert_eq!(fs::read_to_string(local).unwrap(), "{");
+}
+

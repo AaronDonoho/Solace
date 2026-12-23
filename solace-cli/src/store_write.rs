@@ -1399,7 +1399,8 @@ impl Store {
             }
         }
         if !errors.is_empty() {
-            let code = errors[0].1;
+            let fault = errors.iter().map(|e| e.1).find(|code| *code == crate::failure::FAULT);
+            let code = fault.unwrap_or(errors[0].1);
             for (dir, _, message) in errors {
                 out += &format!("\n== In {dir} ==\n{message}");
             }

@@ -61,8 +61,6 @@ pub(super) use crate::tasks::strategy::personas_api;
 pub(super) use crate::tasks::strategy::strategy_runs;
 pub(super) use crate::tasks::strategy::strategy_run;
 pub(super) use crate::tasks::strategy::update_run;
-pub(super) use crate::tasks::strategy::end_strategy_runs;
-pub(super) use crate::tasks::strategy::end_strategy;
 pub(super) use crate::tasks::strategy::strategy_runs_api;
 pub(super) use crate::tasks::strategy::bare_id;
 #[cfg(test)] pub(super) use crate::tasks::strategy::bare_links;
@@ -1287,22 +1285,6 @@ mod tests {
         assert!(!failed_dir(&root).exists());
     }
 
-    /// The first message in the root's inbox, waited for at most 10 s: a test
-    /// that waits for one that never comes fails, it doesn't hang the run.
-    fn next_message(top: &Path) -> PathBuf {
-        let end = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(f) = fs::read_dir(inbox(top))
-                .ok()
-                .and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "json")))
-            {
-                return f;
-            }
-            assert!(std::time::Instant::now() < end, "no message reached the inbox");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     /// Runs `f` on a thread and waits at most 10 s for its result: a call that
     /// would wait forever fails the test instead of hanging the run (D-83).
     fn within<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
@@ -1320,14 +1302,14 @@ mod tests {
         let root = root();
         let held = fsx::try_lock_file(&server_lock(&root)).unwrap().unwrap();
         let top = root.to_path_buf();
-        let taker = std::thread::spawn(move || fs::remove_file(next_message(&top)).unwrap());
+        let taker = std::thread::spawn(move || fs::remove_file(testing::next_message(&top)).unwrap());
         let to = root.to_path_buf();
         within(move || deliver(&to, json!({"kind":"note","task":"t1","author":"solace","text":"x"}))).unwrap();
         taker.join().unwrap();
         // Set aside: the "server" moves it to failed/.
         let top = root.to_path_buf();
         let rejecter = std::thread::spawn(move || {
-            let file = next_message(&top);
+            let file = testing::next_message(&top);
             fs::create_dir_all(failed_dir(&top)).unwrap();
             fs::rename(&file, failed_dir(&top).join(file.file_name().unwrap())).unwrap();
         });
@@ -1338,7 +1320,7 @@ mod tests {
         // Gone: the lock is released and the message stays in the inbox, undelivered.
         let top = root.to_path_buf();
         let stopper = std::thread::spawn(move || {
-            next_message(&top);
+            testing::next_message(&top);
             drop(held);
         });
         let to = root.to_path_buf();
@@ -3473,5 +3455,224 @@ mod tests {
         assert!(!early, "the check ran during the write");
         let personas: Vec<Value> = root_events(&root)[before..].iter().filter(|e| e.get("personas").is_some()).cloned().collect();
         assert_eq!(personas, [json!({"personas": [{"id":"p9","name":"Watched"}]})]);
+    }
+
+    /// A task message that can't be applied is logged once with its task and
+    /// why, never with its text.
+    #[test]
+    fn a_set_aside_message_is_logged_with_its_task_and_why() {
+        let root = root();
+        testing::inbox_file(&root, "m1", json!({"kind": "bogus", "task": "t1", "run": "r1", "text": "private words"}));
+        let errors = crate::error_log::with_log(&root.join("error-log"), || {
+            crate::tasks::drain(&root);
+            crate::error_log::logged(crate::error_log::Severity::Error)
+        });
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let e = &errors[0];
+        assert_eq!((&e["task"], &e["run"], &e["action"]), (&json!("t1"), &json!("r1"), &json!("bogus")));
+        assert!(e["cause"].is_string(), "{e}");
+        assert!(!e.to_string().contains("private"), "{e}");
+    }
+
+    /// An approved proposal that could not be applied is logged as refused
+    /// with its code, never with its words.
+    #[test]
+    fn a_proposal_not_applied_is_logged_as_refused() {
+        let root = root();
+        let rid = page_run(&root);
+        let mut t2 = board::created(&root, &json!({"title": "T2"}), Column::First).unwrap();
+        store::write(&root, &t2).unwrap();
+        let qid = propose(&root, &rid, "task", t2["id"].as_str(), r#"{"title": "Secret title"}"#);
+        t2["runs"] = json!([{"id": "r1", "kind": "work", "state": "running"}]);
+        store::write(&root, &t2).unwrap();
+        let refused = crate::error_log::with_log(&root.join("error-log"), || {
+            assert!(answer(&root, &rid, &qid, "Approve").0.starts_with("Not applied: E7003"));
+            crate::error_log::logged(crate::error_log::Severity::Refused)
+        });
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        let e = &refused[0];
+        assert_eq!((&e["code"], &e["run"], &e["message"]), (&json!("E7003"), &json!(rid), &json!("task proposal not applied")));
+        assert!(!e.to_string().contains("Secret"), "{e}");
+    }
+
+    /// An approved proposal that fails for a reason Solace didn't intend, here
+    /// a decision log it can't read, is logged as an error, never as refused.
+    #[test]
+    fn a_proposal_that_fails_without_a_code_is_logged_as_an_error() {
+        let root = root();
+        let rid = page_run(&root);
+        let mut run = record(&root, "runs", &rid).unwrap();
+        let proposal = json!({"kind": "decision", "fields": {"title": "Secret title", "body": "Secret body"}});
+        run["questions"] =
+            json!([{"id": "q1", "text": "Record it?", "options": ["Approve", "Reject"], "answer": null, "proposal": proposal}]);
+        put_run(&root, &run).unwrap();
+        fs::write(root.join("DECISIONS.md"), [0xff, 0xfe]).unwrap();
+        let (errors, refused) = crate::error_log::with_log(&root.join("error-log"), || {
+            let said = answer(&root, &rid, "q1", "Approve").0;
+            assert!(said.starts_with("Not applied: ") && !said.starts_with("Not applied: E"), "{said}");
+            (crate::error_log::logged(crate::error_log::Severity::Error), crate::error_log::logged(crate::error_log::Severity::Refused))
+        });
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let e = &errors[0];
+        assert_eq!((&e["run"], &e["message"]), (&json!(rid), &json!("decision proposal not applied")));
+        assert!(!e.to_string().contains("Secret"), "{e}");
+    }
+
+    /// A message whose file is listed but can't be found at first is applied, not set aside.
+    #[test]
+    fn a_message_missing_for_a_moment_is_applied() {
+        let root = root();
+        fs::create_dir_all(inbox(&root)).unwrap();
+        let late = root.join("late.json");
+        std::os::unix::fs::symlink(&late, inbox(&root).join("0001.json")).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            crate::jsonx::write(&late, &json!({"id":"0001","kind":"note","task":"t1","author":"solace","text":"later"})).unwrap();
+        });
+        drain(&root);
+        writer.join().unwrap();
+        assert_eq!(board::task(&root, "t1").unwrap()["notes"][0]["text"], "later");
+        assert!(!failed_dir(&root).exists(), "nothing was set aside");
+    }
+
+    /// A message that is never readable is set aside with an event and a log
+    /// entry that hold none of its text, and the message after it is applied.
+    #[test]
+    fn an_unreadable_message_is_announced_and_the_next_applied() {
+        let root = root();
+        testing::inbox_file(&root, "0002", json!({"kind":"note","task":"t1","author":"solace","text":"next"}));
+        fs::write(inbox(&root).join("0001.json"), "{ private words").unwrap();
+        let errors = crate::error_log::with_log(&root.join("error-log"), || {
+            drain(&root);
+            crate::error_log::logged(crate::error_log::Severity::Error)
+        });
+        assert!(rejected(&root, &inbox(&root).join("0001.json")));
+        assert_eq!(board::task(&root, "t1").unwrap()["notes"][0]["text"], "next");
+        let events: Vec<Value> = root_events(&root).into_iter().filter(|e| e.get("unreadMessage").is_some()).collect();
+        assert_eq!(events, [json!({"unreadMessage": "0001.json"})]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0]["message"].as_str().unwrap().contains("0001.json set aside"), "{errors:?}");
+        assert!(!errors[0].to_string().contains("private"), "{errors:?}");
+    }
+
+    /// A message that can be read only once it is set aside is flagged on the task it names.
+    #[test]
+    fn a_message_readable_once_set_aside_tells_its_task() {
+        let root = root();
+        fs::create_dir_all(failed_dir(&root)).unwrap();
+        // The link leads nowhere from the inbox, and to the message from the failed folder.
+        std::os::unix::fs::symlink("message", inbox(&root).join("0001.json")).unwrap();
+        let m = json!({"id":"0001","kind":"note","task":"t1","author":"solace","text":"x"});
+        crate::jsonx::write(&failed_dir(&root).join("message"), &m).unwrap();
+        drain(&root);
+        let t = board::task(&root, "t1").unwrap();
+        assert!(t["notes"][0]["text"].as_str().unwrap().contains("set aside"));
+        assert_eq!(t["attention"]["reason"], "a task message was set aside");
+        assert!(root_events(&root).iter().all(|e| e.get("unreadMessage").is_none()));
+    }
+
+    /// A sender goes on waiting when its message is only missing for a moment.
+    #[test]
+    fn a_message_missing_for_a_moment_is_not_taken_as_applied() {
+        let root = root();
+        let _held = fsx::try_lock_file(&server_lock(&root)).unwrap().unwrap();
+        let sent = send(&root, json!({"kind":"note","task":"t1","text":"x"})).unwrap();
+        let (away, back) = (root.join("away"), sent.clone());
+        fs::rename(&sent, &away).unwrap();
+        let start = std::time::Instant::now();
+        let mover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            fs::rename(&away, &back).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            fs::remove_file(&back).unwrap();
+        });
+        let top = root.to_path_buf();
+        assert!(within(move || applied(&top, &sent)));
+        assert!(start.elapsed() >= Duration::from_millis(400));
+        mover.join().unwrap();
+    }
+
+    /// D-269: the server starts with a damaged task under an active feature.
+    #[test]
+    fn a_damaged_task_does_not_stop_the_others_being_planned() {
+        let root = root();
+        let f = strategy_api(&root, "POST", &["features"], json!({"title": "Search", "state": "active"})).unwrap();
+        for id in ["a", "bad", "c"] {
+            stored_backlog_task(&root, id, &f["id"]);
+        }
+        let local = testing::damage_local_file(&root, "bad");
+        plan_active(&root).unwrap();
+        assert_eq!((column_of(&root, "a"), column_of(&root, "c")), ("planning".into(), "planning".into()));
+        let bad = board::all_tasks(&root).unwrap().into_iter().find(|t| t["id"] == "bad").unwrap();
+        assert_eq!(bad["column"], "backlog");
+        assert_eq!(fs::read_to_string(local).unwrap(), "{");
+    }
+
+    /// A file that exists but can't be read stops the batch, so no rollback takes it for a new one.
+    #[test]
+    fn a_batch_refuses_a_file_it_cannot_read() {
+        let root = root();
+        let unreadable = board::store_dir(&root).join("t9.json");
+        fs::create_dir(&unreadable).unwrap();
+        let batch = batch(&root).unwrap();
+        assert!(batch_keep(&unreadable).is_err());
+        batch_rollback(batch);
+        assert!(unreadable.is_dir());
+    }
+
+    /// A review starts while an operation logs the list it read before: the
+    /// last list a page hears still has the new review.
+    #[test]
+    fn a_started_review_is_listed_after_a_list_logged_meanwhile() {
+        let (_serial, root) = served_root();
+        let config = notes_config(&root);
+        let reviewer = fs::read_to_string(&config).unwrap().replace("role_models.worker", "role_models.reviewer");
+        fs::write(&config, reviewer).unwrap();
+        let (read, was_read) = mpsc::channel();
+        let (started, was_started) = mpsc::channel();
+        let top = root.clone();
+        let lister = std::thread::spawn(move || {
+            op(&top.clone(), move || {
+                let reviews = crate::system_reviews::listed(&top);
+                read.send(()).unwrap();
+                let _ = was_started.recv_timeout(Duration::from_millis(300));
+                log(&top, "", &json!({"systemReviews": reviews}));
+                Ok(())
+            })
+            .unwrap()
+        });
+        was_read.recv().unwrap();
+        let run = crate::board::setup::with_config(&config, || crate::system_reviews::begin(&root, &["security".to_string()])).unwrap();
+        let _ = started.send(());
+        lister.join().unwrap();
+        let last = root_events(&root).into_iter().rev().find_map(|e| e.get("systemReviews").cloned()).unwrap();
+        fs::remove_dir_all(root.join(".solace/system-reviews")).unwrap();
+        assert_eq!(last[0]["id"], run["id"]);
+    }
+
+    #[test]
+    fn runs_started_in_one_second_are_listed_in_start_order() {
+        let root = root();
+        let designer = || -> Result<Value, Failure> {
+            Ok(json!({
+                "models": [{"id":"fake","label":"Fake","agent":"codex","run":["sh"]}],
+                "role_models": {"designer": {"default": "fake"}}
+            }))
+        };
+        let strategy = |m: &str, parts: &[&str], body: Value| runs_api(&root, m, parts, body, models);
+        let design = |m: &str, parts: &[&str], body: Value| super::strategy::design_runs_with(&root, m, parts, body, designer);
+        type Call<'a> = &'a dyn Fn(&str, &[&str], Value) -> Result<Value, (u16, Failure)>;
+        for call in [&strategy as Call, &design as Call] {
+            let started: Vec<Value> = (0..8)
+                .map(|_| {
+                    let run = call("POST", &[], json!({"model": "fake", "text": "x", "context": {"kind": "page"}})).unwrap();
+                    call("POST", &[run["id"].as_str().unwrap(), "end"], json!({})).unwrap();
+                    run["id"].clone()
+                })
+                .collect();
+            let listed = call("GET", &[], json!({})).unwrap();
+            assert_eq!(listed.as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>(), started);
+        }
     }
 }

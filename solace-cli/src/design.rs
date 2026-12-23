@@ -1892,3 +1892,23 @@ fn check_reference(
     let target = if matches!(kind, ValueKind::Screen) { "screen" } else { "tab" };
     Err(invalid(format!("{at} property {property:?} names no {target} {name:?}")))
 }
+
+/// A line for each design run `rid` saved: its id, title and the versions from
+/// that run. Read under the save lock, so a save in progress is listed too.
+pub(crate) fn saved_by_run(top: &std::path::Path, rid: &str) -> Result<Vec<String>, Failure> {
+    let data = top.join(DATA_DIR);
+    std::fs::create_dir_all(&data)?;
+    let _lock = crate::fsx::lock_file(&data.join("lock"))?;
+    let source = serde_json::json!({"kind": "run", "id": rid});
+    let mut lines = Vec::new();
+    for design in listed(top)?.as_array().into_iter().flatten() {
+        let id = design["id"].as_str().unwrap_or_default();
+        let versions = versions(top, id)?;
+        let saved = versions.as_array().into_iter().flatten().rev().filter(|v| v["source"] == source);
+        let numbers: Vec<String> = saved.map(|v| v["number"].to_string()).collect();
+        if !numbers.is_empty() {
+            lines.push(format!("- design:{id} {}: version {}", design["title"].as_str().unwrap_or(""), numbers.join(", ")));
+        }
+    }
+    Ok(lines)
+}

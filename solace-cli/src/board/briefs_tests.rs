@@ -1520,3 +1520,22 @@ fn a_tech_debt_tasks_notes_lead_its_first_call_past_a_misleading_title() {
     assert!(next.contains("flow.taint"), "{next}");
 }
 
+#[test]
+fn task_peek_says_a_task_is_damaged() {
+    let p = testing::project(&[("src/app.gleam", "pub fn main() { 1 }\n")]);
+    let s = open(&p.root).unwrap();
+    let dep = api(&s.root, "POST", "/tasks", json!({"title":"Dependency"})).unwrap();
+    let mut t = api(&s.root, "POST", "/tasks", json!({"title":"Mine"})).unwrap();
+    t["dependsOn"] = json!([dep["id"]]);
+    t["runs"] = json!([{"id":"r1","kind":"work","state":"running"}]);
+    tasks::put(&s, &t).unwrap();
+    let did = dep["id"].as_str().unwrap();
+    testing::damage_local_file(&p.root, did);
+    let args = ["task", "peek", did].map(String::from);
+    let peeked = with_root(&p.root, || {
+        with_context(t["id"].as_str().unwrap(), "r1", || run_options(&args, &mut || Ok(String::new()), None, 10_000, &[]))
+    });
+    let e = peeked.unwrap_err().0;
+    assert!(e.contains("can't be read"), "{e}");
+}
+

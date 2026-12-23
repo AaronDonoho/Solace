@@ -19,6 +19,7 @@ import lustre/element/html
 import lustre/event
 import migration
 import modem
+import plan_usage
 import settings
 import setup
 import solace_board
@@ -35,6 +36,7 @@ pub fn main() -> Nil {
   let assert Ok(_) = design.register()
   let assert Ok(_) = delivery.register()
   let assert Ok(_) = sysreview.register()
+  let assert Ok(_) = plan_usage.register()
   let assert Ok(_) =
     lustre.application(init, update, view)
     |> lustre.start("#app", Nil)
@@ -200,10 +202,11 @@ pub fn init(_flags: Nil) -> #(Model, Effect(Msg)) {
       }
     Error(_) -> effect.none()
   }
-  // A link's address shows the board until the record is found.
-  let #(shown, found) = case initial {
-    RecordLink(kind, id) -> #(Board, find(kind, id, True, Board, 0))
-    _ -> #(initial, effect.none())
+  // A link's address shows the board until the record is found, and only the
+  // page the record opens on counts as shown.
+  let #(shown, visits, first) = case initial {
+    RecordLink(kind, id) -> #(Board, -1, find(kind, id, True, Board, -1))
+    _ -> #(initial, 0, effect.from(fn(_) { report_shown(page_of(initial)) }))
   }
   // The board, Strategy, Delivery, Design and System Review are open from the
   // start, hidden, so they hear of what needs the human and can flag their tab.
@@ -233,7 +236,7 @@ pub fn init(_flags: Nil) -> #(Model, Effect(Msg)) {
       focus: no_focus,
       attention: [],
       columns: [],
-      visits: 0,
+      visits: visits,
       setup: [],
     ),
     effect.batch([
@@ -253,7 +256,7 @@ pub fn init(_flags: Nil) -> #(Model, Effect(Msg)) {
       effect.from(fn(send) { load_setup(fn(text) { send(SetupLoaded(text)) }) }),
       // A tool that breaks after it passed brings the checklist back.
       effect.from(fn(send) { recheck_setup(fn() { send(CheckSetup) }) }),
-      found,
+      first,
       renamed,
     ]),
   )
@@ -492,6 +495,7 @@ pub fn view(model: Model) -> Element(Msg) {
         "Settings",
         Settings(current_settings_tab),
       ),
+      element.element("solace-plan-usage", [], []),
     ]),
     setup.view(model.setup, CheckSetup, InstallTool),
     ..list.map(model.opened, fn(r) {
@@ -774,7 +778,8 @@ pub type Model {
     attention: List(String),
     columns: List(solace_task.Column),
     /// How many times the shown page changed; a lookup asked before a change
-    /// ignores its reply, even when the page is shown again.
+    /// ignores its reply, even when the page is shown again. -1 while the
+    /// record link the shell loaded on is looked up, with no page shown yet.
     visits: Int,
     /// The tools the first-run check still recommends; [] hides the checklist.
     setup: List(setup.Item),
@@ -823,22 +828,33 @@ fn enter_scroll(page: String) -> Nil
 fn show(model: Model, route: Route) -> #(Model, Effect(Msg)) {
   let entering = page_of(route)
   let leaving = page_of(model.route)
+  let new = newly_shown(model, route)
   let next =
     Model(
       ..model,
       route: route,
       opened: open(model.opened, route),
       attention: list.filter(model.attention, fn(p) { p != entering }),
-      visits: case leaving == entering {
-        True -> model.visits
-        False -> model.visits + 1
+      visits: case new {
+        True -> model.visits + 1
+        False -> model.visits
       },
     )
+  let report = case new {
+    True -> effect.from(fn(_) { report_shown(entering) })
+    False -> effect.none()
+  }
   case leaving == entering {
-    True -> #(next, effect.none())
+    True -> #(next, report)
     False -> {
       leave_scroll(page_of(model.route))
-      #(next, effect.before_paint(fn(_, _) { enter_scroll(entering) }))
+      #(
+        next,
+        effect.batch([
+          report,
+          effect.before_paint(fn(_, _) { enter_scroll(entering) }),
+        ]),
+      )
     }
   }
 }
@@ -1289,3 +1305,12 @@ fn delivery_tab(model: Model) -> String {
 
 @external(javascript, "./setup_ffi.mjs", "install_tool")
 fn install_tool(tool: String, receive: fn(String) -> Nil) -> Nil
+
+/// Counts a page the human was shown in the server's record of use.
+@external(javascript, "./page_shown.mjs", "page_shown")
+fn report_shown(page: String) -> Nil
+
+/// Whether showing `route` puts a page in front of the human that wasn't there.
+pub fn newly_shown(model: Model, route: Route) -> Bool {
+  page_of(route) != page_of(model.route) || model.visits < 0
+}
